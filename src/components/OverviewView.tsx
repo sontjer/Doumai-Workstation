@@ -63,12 +63,17 @@ function TrendChart({
   const chartH = height - padTop - padBottom;
 
   const values = data.map((d) => d[metric]);
-  const maxVal = Math.max(...values, 1) * 1.12;
+  const rawMax = Math.max(...values, 1);
+  const rawMin = Math.min(...values, 0);
+  const maxVal = rawMax > 0 ? rawMax * 1.12 : 1;
+  const minVal = rawMin < 0 ? rawMin * 1.12 : 0;
+  const span = Math.max(maxVal - minVal, 1);
+  const zeroY = padTop + chartH - ((0 - minVal) / span) * chartH;
   const stepX = data.length > 1 ? chartW / (data.length - 1) : chartW;
 
   const points = data.map((d, idx) => {
     const x = padX + idx * stepX;
-    const y = padTop + chartH - (d[metric] / maxVal) * chartH;
+    const y = padTop + chartH - ((d[metric] - minVal) / span) * chartH;
     return { x, y, raw: d };
   });
 
@@ -77,10 +82,15 @@ function TrendChart({
     .join(' ');
   const areaPath =
     points.length > 0
-      ? `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${(padTop + chartH).toFixed(1)} L ${points[0].x.toFixed(1)} ${(padTop + chartH).toFixed(1)} Z`
+      ? `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${zeroY.toFixed(1)} L ${points[0].x.toFixed(1)} ${zeroY.toFixed(1)} Z`
       : '';
 
   const activePoint = hoverIdx !== null ? points[hoverIdx] : points[points.length - 1];
+  const activeVal = activePoint ? activePoint.raw[metric] : 0;
+  const formattedActiveVal =
+    metric === 'newFollowers' && activeVal > 0
+      ? `+${formatExactNumber(activeVal)}`
+      : formatExactNumber(activeVal);
 
   return (
     <div className="relative">
@@ -88,11 +98,13 @@ function TrendChart({
         <div className="flex items-baseline gap-3">
           <span className="text-xs text-[#94A3B8]">{activePoint?.raw.date ?? '--'}</span>
           <span className="font-mono tabular-nums text-xl font-semibold text-white">
-            {activePoint ? formatExactNumber(activePoint.raw[metric]) : '0'}
+            {formattedActiveVal}
           </span>
           <span className="text-xs text-[#64748B]">{meta.unit}</span>
         </div>
-        <span className="text-xs text-[#64748B]">近 14 日每日数据明细（悬停查看单日）</span>
+        <span className="text-xs text-[#64748B]">
+          近 {Math.max(data.length, 1)} 日每日数据明细（悬停查看单日）
+        </span>
       </div>
 
       <svg
@@ -301,8 +313,13 @@ export function OverviewView({
             <span className="font-mono tabular-nums text-2xl font-semibold text-white">
               {formatCompactCount(account.followers)}
             </span>
-            <span className="font-mono tabular-nums text-xs text-[#22C55E]">
-              +{formatExactNumber(account.followersDelta7d)} 近7日
+            <span
+              className={`font-mono tabular-nums text-xs ${
+                account.followersDelta7d < 0 ? 'text-[#F59E0B]' : 'text-[#22C55E]'
+              }`}
+            >
+              {account.followersDelta7d >= 0 ? '+' : ''}
+              {formatExactNumber(account.followersDelta7d)} 近7日
             </span>
           </div>
           <div className="mt-1.5 font-mono tabular-nums text-xs text-[#64748B]">

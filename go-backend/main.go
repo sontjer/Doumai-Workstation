@@ -266,8 +266,8 @@ func applySyncedCreator(state *StudioState, synced *douyin.SyncedCreatorResult, 
 		engRate = float64(int((float64(totalEngagements)/float64(totalViews))*10000)) / 100.0
 	}
 
-	followersDelta := int64(0)
-	if prevMode != "demo" && prevID == synced.DouyinID && synced.Followers > prevFollowers {
+	followersDelta := synced.FollowersDelta7d
+	if followersDelta == 0 && prevMode != "demo" && prevID == synced.DouyinID && prevFollowers > 0 {
 		followersDelta = synced.Followers - prevFollowers
 	}
 
@@ -276,24 +276,82 @@ func applySyncedCreator(state *StudioState, synced *douyin.SyncedCreatorResult, 
 		signature = "已通过本机浏览器同步抖音创作者中心数据"
 	}
 
-	// Build a clean 7-day trend anchored on today's synced snapshot (never retain demo numbers)
-	dailyTrend := make([]map[string]any, 0, 7)
-	for i := 6; i >= 0; i-- {
-		d := now.AddDate(0, 0, -i).Format("01-02")
-		if i == 0 {
-			dailyTrend = append(dailyTrend, map[string]any{
-				"date":         d,
-				"views":        totalViews,
-				"newFollowers": followersDelta,
-				"likes":        synced.TotalLikes,
-			})
-		} else {
-			dailyTrend = append(dailyTrend, map[string]any{
-				"date":         d,
-				"views":        int64(0),
-				"newFollowers": int64(0),
-				"likes":        int64(0),
-			})
+	// Prefer real daily trend series scraped from Douyin Creator Center Data Overview / Follower Portrait
+	var dailyTrend []map[string]any
+	totalViews7d := totalViews
+	if len(synced.DailyTrend) > 0 {
+		dailyTrend = synced.DailyTrend
+		var views7dSum int64
+		var fans7dSum int64
+		start7 := len(dailyTrend) - 7
+		if start7 < 0 {
+			start7 = 0
+		}
+		for i := start7; i < len(dailyTrend); i++ {
+			views7dSum += toInt64(dailyTrend[i]["views"])
+			fans7dSum += toInt64(dailyTrend[i]["newFollowers"])
+		}
+		if views7dSum > 0 {
+			totalViews7d = views7dSum
+		}
+		if fans7dSum != 0 || synced.FollowersDelta7d == 0 {
+			followersDelta = fans7dSum
+		}
+	} else {
+		// Preserve previously synced local daily history for the same account instead of wiping to zero
+		existingByDate := map[string]map[string]any{}
+		if prevMode != "demo" && prevID == synced.DouyinID {
+			if prevArr, ok := state.Account["dailyTrend"].([]any); ok {
+				for _, item := range prevArr {
+					if m, ok := item.(map[string]any); ok {
+						if d, ok := m["date"].(string); ok && d != "" {
+							existingByDate[d] = m
+						}
+					}
+				}
+			} else if prevTyped, ok := state.Account["dailyTrend"].([]map[string]any); ok {
+				for _, m := range prevTyped {
+					if d, ok := m["date"].(string); ok && d != "" {
+						existingByDate[d] = m
+					}
+				}
+			}
+		}
+
+		dailyTrend = make([]map[string]any, 0, 7)
+		todayStr := now.Format("01-02")
+		for i := 6; i >= 0; i-- {
+			d := now.AddDate(0, 0, -i).Format("01-02")
+			if d == todayStr {
+				prevTodayFans := int64(0)
+				if prevToday, ok := existingByDate[d]; ok {
+					prevTodayFans = toInt64(prevToday["newFollowers"])
+				}
+				todayFans := followersDelta
+				if synced.FollowersDelta7d == 0 && prevMode != "demo" && prevID == synced.DouyinID {
+					todayFans = prevTodayFans + (synced.Followers - prevFollowers)
+				}
+				dailyTrend = append(dailyTrend, map[string]any{
+					"date":         d,
+					"views":        totalViews,
+					"newFollowers": todayFans,
+					"likes":        synced.TotalLikes,
+				})
+			} else if old, ok := existingByDate[d]; ok {
+				dailyTrend = append(dailyTrend, map[string]any{
+					"date":         d,
+					"views":        toInt64(old["views"]),
+					"newFollowers": toInt64(old["newFollowers"]),
+					"likes":        toInt64(old["likes"]),
+				})
+			} else {
+				dailyTrend = append(dailyTrend, map[string]any{
+					"date":         d,
+					"views":        int64(0),
+					"newFollowers": int64(0),
+					"likes":        int64(0),
+				})
+			}
 		}
 	}
 
@@ -316,7 +374,7 @@ func applySyncedCreator(state *StudioState, synced *douyin.SyncedCreatorResult, 
 		"followersDelta7d": followersDelta,
 		"following":        synced.Following,
 		"totalLikes":       synced.TotalLikes,
-		"totalViews7d":     totalViews,
+		"totalViews7d":     totalViews7d,
 		"engagementRate":   engRate,
 		"videoCount":       synced.VideoCount,
 		"lastSyncedAt":     now.UTC().Format(time.RFC3339),

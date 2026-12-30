@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,11 +23,13 @@ import (
 )
 
 const (
-	CreatorHomeURL    = "https://creator.douyin.com/"
-	CreatorDashURL    = "https://creator.douyin.com/creator-micro/home"
-	CreatorManageURL  = "https://creator.douyin.com/creator-micro/content/manage"
-	CreatorCommentURL = "https://creator.douyin.com/creator-micro/interactive/comment"
-	CreatorUploadURL  = "https://creator.douyin.com/creator-micro/content/upload"
+	CreatorHomeURL          = "https://creator.douyin.com/"
+	CreatorDashURL          = "https://creator.douyin.com/creator-micro/home"
+	CreatorStatsOverviewURL = "https://creator.douyin.com/creator-micro/data/stats/overview"
+	CreatorFollowerStatsURL = "https://creator.douyin.com/creator-micro/data/stats/follower/portrait"
+	CreatorManageURL        = "https://creator.douyin.com/creator-micro/content/manage"
+	CreatorCommentURL       = "https://creator.douyin.com/creator-micro/interactive/comment"
+	CreatorUploadURL        = "https://creator.douyin.com/creator-micro/content/upload"
 )
 
 var allowedHosts = map[string]bool{
@@ -58,19 +61,21 @@ type PublishPayload struct {
 }
 
 type SyncedCreatorResult struct {
-	Nickname      string
-	DouyinID      string
-	Avatar        string
-	Signature     string
-	VerifiedLabel string
-	Followers     int64
-	Following     int64
-	TotalLikes    int64
-	VideoCount    int64
-	CookieCount   int
-	Videos        []map[string]any
-	Comments      []map[string]any
-	Diagnostic    map[string]any
+	Nickname         string
+	DouyinID         string
+	Avatar           string
+	Signature        string
+	VerifiedLabel    string
+	Followers        int64
+	FollowersDelta7d int64
+	Following        int64
+	TotalLikes       int64
+	VideoCount       int64
+	CookieCount      int
+	DailyTrend       []map[string]any
+	Videos           []map[string]any
+	Comments         []map[string]any
+	Diagnostic       map[string]any
 }
 
 func NewRodEngine(dataDir, chromiumPath string, headless bool) *RodEngine {
@@ -473,7 +478,7 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 
 	isInterestingAPI := func(u string) bool {
 		ul := strings.ToLower(u)
-		if !strings.Contains(ul, "douyin.com") {
+		if !strings.Contains(ul, "douyin.com") && !strings.Contains(ul, "amemv.com") {
 			return false
 		}
 		// Skip static assets
@@ -488,7 +493,14 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 			strings.Contains(ul, "/work_list") ||
 			strings.Contains(ul, "/aweme/list") ||
 			strings.Contains(ul, "/aweme/post") ||
-			strings.Contains(ul, "comment")
+			strings.Contains(ul, "comment") ||
+			strings.Contains(ul, "/data/") ||
+			strings.Contains(ul, "overview") ||
+			strings.Contains(ul, "fans") ||
+			strings.Contains(ul, "follower") ||
+			strings.Contains(ul, "trend") ||
+			strings.Contains(ul, "billboard") ||
+			strings.Contains(ul, "portrait")
 	}
 
 	_ = proto.NetworkEnable{}.Call(page)
@@ -569,13 +581,124 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 		parseProfilePayload(evalRes.Value.Str(), result)
 	}
 
+	type tappedResp struct {
+		URL    string `json:"url"`
+		Status int    `json:"status"`
+		Body   string `json:"body"`
+	}
+
+	summarizeAPI := func(rawURL string, status int, body []byte) map[string]any {
+		cleanPath := rawURL
+		if parsed, err := url.Parse(rawURL); err == nil {
+			cleanPath = parsed.Host + parsed.Path
+		}
+		topKeys := []string{}
+		if obj, err := decodeJSONMap(body); err == nil {
+			for k := range obj {
+				topKeys = append(topKeys, k)
+				if len(topKeys) >= 12 {
+					break
+				}
+			}
+		}
+		return map[string]any{
+			"path":    cleanPath,
+			"status":  status,
+			"bytes":   len(body),
+			"topKeys": topKeys,
+		}
+	}
+
+	drainTapped := func() []tappedResp {
+		tapRes, err := page.Timeout(8 * time.Second).Eval(`() => {
+			const arr = window.__dpCaptured || [];
+			window.__dpCaptured = [];
+			return JSON.stringify(arr);
+		}`)
+		if err != nil {
+			return nil
+		}
+		var tapped []tappedResp
+		if json.Unmarshal([]byte(tapRes.Value.Str()), &tapped) != nil {
+			return nil
+		}
+		return tapped
+	}
+
+	trendMap := map[string]*dailyPointAcc{}
+	trendAPIs := []map[string]any{}
+	var summaryDelta7d int64
+
+	ingestTrendResp := func(rawURL string, status int, body []byte) {
+		if !isTrendCandidateURL(rawURL) {
+			return
+		}
+		if len(trendAPIs) < 40 {
+			trendAPIs = append(trendAPIs, summarizeAPI(rawURL, status, body))
+		}
+		parseDailyTrendJSONBytes(body, trendMap, &summaryDelta7d)
+	}
+
+	// Drain initial /creator-micro/home API responses for profile & home overview trends
+	for _, item := range drainTapped() {
+		b := []byte(item.Body)
+		if strings.Contains(strings.ToLower(item.URL), "user") || strings.Contains(strings.ToLower(item.URL), "home") {
+			parseProfileJSONBytes(b, result)
+		}
+		ingestTrendResp(item.URL, item.Status, b)
+	}
+
 	capMu.Lock()
 	for _, item := range capturedList {
 		if strings.Contains(item.URL, "user") || strings.Contains(item.URL, "home") {
 			parseProfileJSONBytes(item.Body, result)
 		}
+		ingestTrendResp(item.URL, 200, item.Body)
 	}
 	capMu.Unlock()
+
+	// Step 1.5: Navigate to Data Stats Overview (and Follower Portrait if needed) to pull real daily new followers, views, and likes
+	if onProgress != nil {
+		onProgress("syncing", fmt.Sprintf("已识别账号「%s」，正在同步近 7/14 日涨粉与播放趋势...", fallbackName(result.Nickname)))
+	}
+	_, _ = page.Eval(`() => { window.__dpCaptured = []; return true; }`)
+	_ = page.Navigate(CreatorStatsOverviewURL)
+	_ = page.WaitLoad()
+	time.Sleep(3500 * time.Millisecond)
+
+	for _, item := range drainTapped() {
+		ingestTrendResp(item.URL, item.Status, []byte(item.Body))
+	}
+
+	// Fallback DOM check on Data Overview for 7-day net followers summary if API keys differ
+	if evalRes, err := page.Timeout(6 * time.Second).Eval(`() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''`); err == nil {
+		if domDelta, ok := parseNetFollowersFromText(evalRes.Value.Str()); ok && summaryDelta7d == 0 {
+			summaryDelta7d = domDelta
+		}
+	}
+
+	if !hasFollowerTrendData(trendMap) {
+		_, _ = page.Eval(`() => { window.__dpCaptured = []; return true; }`)
+		_ = page.Navigate(CreatorFollowerStatsURL)
+		_ = page.WaitLoad()
+		time.Sleep(3500 * time.Millisecond)
+		for _, item := range drainTapped() {
+			ingestTrendResp(item.URL, item.Status, []byte(item.Body))
+		}
+		if evalRes, err := page.Timeout(6 * time.Second).Eval(`() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''`); err == nil {
+			if domDelta, ok := parseNetFollowersFromText(evalRes.Value.Str()); ok && summaryDelta7d == 0 {
+				summaryDelta7d = domDelta
+			}
+		}
+	}
+
+	capMu.Lock()
+	for _, item := range capturedList {
+		ingestTrendResp(item.URL, 200, item.Body)
+	}
+	capMu.Unlock()
+
+	result.DailyTrend, result.FollowersDelta7d = buildDailyTrendSlice(trendMap, summaryDelta7d)
 
 	// Step 2: Navigate to Content Manage page to pull published videos
 	if onProgress != nil {
@@ -629,55 +752,12 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 	_ = page.WaitLoad()
 	time.Sleep(4500 * time.Millisecond)
 
-	type tappedResp struct {
-		URL    string `json:"url"`
-		Status int    `json:"status"`
-		Body   string `json:"body"`
-	}
 	diagAPIs := []map[string]any{}
 	selectTemplateURL := ""
 	selectQueryKeys := []string{}
 	noticeParsedCount := 0
 	selectFetchCount := 0
 	extraItemIDs := map[string]string{} // titlePrefix or id -> exact item_id from /aweme/v1/creator/item/list/
-
-	summarizeAPI := func(rawURL string, status int, body []byte) map[string]any {
-		cleanPath := rawURL
-		if parsed, err := url.Parse(rawURL); err == nil {
-			cleanPath = parsed.Host + parsed.Path
-		}
-		topKeys := []string{}
-		if obj, err := decodeJSONMap(body); err == nil {
-			for k := range obj {
-				topKeys = append(topKeys, k)
-				if len(topKeys) >= 12 {
-					break
-				}
-			}
-		}
-		return map[string]any{
-			"path":    cleanPath,
-			"status":  status,
-			"bytes":   len(body),
-			"topKeys": topKeys,
-		}
-	}
-
-	drainTapped := func() []tappedResp {
-		tapRes, err := page.Timeout(8 * time.Second).Eval(`() => {
-			const arr = window.__dpCaptured || [];
-			window.__dpCaptured = [];
-			return JSON.stringify(arr);
-		}`)
-		if err != nil {
-			return nil
-		}
-		var tapped []tappedResp
-		if json.Unmarshal([]byte(tapRes.Value.Str()), &tapped) != nil {
-			return nil
-		}
-		return tapped
-	}
 
 	processTapped := func(tapped []tappedResp) {
 		for _, item := range tapped {
@@ -1087,10 +1167,14 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 		"commentPageUI":        uiInfoRaw,
 		"capturedCommentAPIs":  diagAPIs,
 		"commentDomPreviewLen": len([]rune(domPreview)),
+		"dailyTrendCount":      len(result.DailyTrend),
+		"followersDelta7d":     result.FollowersDelta7d,
+		"dailyTrendSample":     result.DailyTrend,
+		"capturedTrendAPIs":    trendAPIs,
 	}
 
-	log.Printf("[douyin] sync finished: nickname=%s douyinId=%s followers=%d videos=%d (withComments=%d) comments=%d (notice=%d select=%d)",
-		result.Nickname, result.DouyinID, result.Followers, len(result.Videos), videosWithComments, len(result.Comments), noticeParsedCount, selectFetchCount)
+	log.Printf("[douyin] sync finished: nickname=%s douyinId=%s followers=%d delta7d=%d trendDays=%d videos=%d (withComments=%d) comments=%d (notice=%d select=%d)",
+		result.Nickname, result.DouyinID, result.Followers, result.FollowersDelta7d, len(result.DailyTrend), len(result.Videos), videosWithComments, len(result.Comments), noticeParsedCount, selectFetchCount)
 
 	return result, nil
 }
@@ -1760,6 +1844,451 @@ func getInt64(m map[string]any, keys ...string) int64 {
 		}
 	}
 	return 0
+}
+
+type dailyPointAcc struct {
+	Views           int64
+	HasViews        bool
+	NewFollowers    int64
+	HasNewFollowers bool
+	AddFollowers    int64
+	HasAddFollowers bool
+	CancelFollowers int64
+	HasCancel       bool
+	Likes           int64
+	HasLikes        bool
+}
+
+func isTrendCandidateURL(rawURL string) bool {
+	ul := strings.ToLower(rawURL)
+	if !strings.Contains(ul, "douyin.com") && !strings.Contains(ul, "amemv.com") {
+		return false
+	}
+	for _, skip := range []string{"monitor_web", "abtest", "comment", "/notice/", "im/token", "starlight", "mcn/", "ai_creation", "vmok", "browser-settings", "vc/setting"} {
+		if strings.Contains(ul, skip) {
+			return false
+		}
+	}
+	for _, kw := range []string{"/data/", "stat", "overview", "fans", "follower", "trend", "metric", "portrait", "billboard", "home", "analysis", "report", "dashboard", "index"} {
+		if strings.Contains(ul, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func getSignedInt64(v any) (int64, bool) {
+	if v == nil {
+		return 0, false
+	}
+	switch val := v.(type) {
+	case json.Number:
+		if n, err := val.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := val.Float64(); err == nil {
+			return int64(f), true
+		}
+	case float64:
+		return int64(val), true
+	case int64:
+		return val, true
+	case int:
+		return int64(val), true
+	case string:
+		s := strings.TrimSpace(strings.ReplaceAll(val, ",", ""))
+		if s == "" || s == "-" || s == "--" {
+			return 0, false
+		}
+		mult := float64(1)
+		if strings.HasSuffix(s, "万") {
+			mult = 10000
+			s = strings.TrimSuffix(s, "万")
+		} else if strings.HasSuffix(s, "亿") {
+			mult = 100000000
+			s = strings.TrimSuffix(s, "亿")
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && mult == 1 {
+			return n, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return int64(f * mult), true
+		}
+	}
+	return 0, false
+}
+
+var (
+	reYYYYMMDD   = regexp.MustCompile(`^(20\d{2})[-/.年]?(\d{1,2})[-/.月]?(\d{1,2})日?$`)
+	reMMDD       = regexp.MustCompile(`^(\d{1,2})[-/.月](\d{1,2})日?$`)
+	reNetFansDOM = regexp.MustCompile(`(?:净增粉丝|新增粉丝|粉丝净增|涨粉)[\s：:]*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(万|亿)?`)
+)
+
+func normalizeDateKey(raw any) string {
+	now := time.Now()
+	var t time.Time
+	var ok bool
+
+	switch val := raw.(type) {
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" || len(s) > 24 {
+			return ""
+		}
+		// Strip trailing time part if present (e.g. "2026-12-24 00:00:00")
+		if idx := strings.IndexAny(s, " T"); idx > 0 {
+			s = s[:idx]
+		}
+		if len(s) == 8 {
+			if parsed, err := time.Parse("20060102", s); err == nil {
+				t, ok = parsed, true
+			}
+		}
+		if !ok {
+			if m := reYYYYMMDD.FindStringSubmatch(s); len(m) == 4 {
+				yr, _ := strconv.Atoi(m[1])
+				mo, _ := strconv.Atoi(m[2])
+				dy, _ := strconv.Atoi(m[3])
+				if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+					t, ok = time.Date(yr, time.Month(mo), dy, 0, 0, 0, 0, now.Location()), true
+				}
+			} else if m := reMMDD.FindStringSubmatch(s); len(m) == 3 {
+				mo, _ := strconv.Atoi(m[1])
+				dy, _ := strconv.Atoi(m[2])
+				if mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 {
+					yr := now.Year()
+					cand := time.Date(yr, time.Month(mo), dy, 0, 0, 0, 0, now.Location())
+					if cand.After(now.AddDate(0, 0, 2)) {
+						cand = time.Date(yr-1, time.Month(mo), dy, 0, 0, 0, 0, now.Location())
+					}
+					t, ok = cand, true
+				}
+			}
+		}
+	default:
+		if n, valid := getSignedInt64(raw); valid {
+			if n >= 20200101 && n <= 20991231 {
+				if parsed, err := time.Parse("20060102", strconv.FormatInt(n, 10)); err == nil {
+					t, ok = parsed, true
+				}
+			} else if n > 1600000000000 && n < 2500000000000 {
+				t, ok = time.UnixMilli(n), true
+			} else if n > 1600000000 && n < 2500000000 {
+				t, ok = time.Unix(n, 0), true
+			}
+		}
+	}
+	if !ok {
+		return ""
+	}
+	// Accept only recent daily analytics dates (within last 60 days and not > 2 days in future)
+	if t.Before(now.AddDate(0, 0, -60)) || t.After(now.AddDate(0, 0, 2)) {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
+func classifyTrendMetric(rawKey string) string {
+	k := strings.ToLower(strings.TrimSpace(rawKey))
+	if k == "" {
+		return ""
+	}
+	// Exclude ratios, portraits, and cumulative totals
+	for _, ex := range []string{"rate", "ratio", "percent", "portrait", "gender", "age", "province", "city", "total_fans", "total_follower", "fans_total", "follower_total", "total_favorited", "avg_"} {
+		if strings.Contains(k, ex) {
+			return ""
+		}
+	}
+	// Cancel / lost followers
+	for _, kw := range []string{"cancel_fan", "cancel_follow", "unfollow", "lost_fan", "fans_cancel", "掉粉", "取关", "流失粉丝"} {
+		if strings.Contains(k, kw) {
+			return "cancelFollowers"
+		}
+	}
+	// Net / new followers (highest priority for net_*)
+	for _, kw := range []string{
+		"net_fan", "net_follow", "net_increase", "fans_net", "follower_net",
+		"净增粉丝", "粉丝净增", "净涨粉",
+	} {
+		if strings.Contains(k, kw) {
+			return "netFollowers"
+		}
+	}
+	for _, kw := range []string{
+		"fans_inc", "fan_inc", "increase_fan", "inc_fan", "new_fan", "new_follow",
+		"add_fan", "fans_add", "fans_delta", "fans_diff", "fans_change",
+		"follow_inc", "follower_inc", "follower_add", "follower_delta", "fans_growth",
+		"新增粉丝", "涨粉", "粉丝增量", "粉丝增长",
+	} {
+		if strings.Contains(k, kw) {
+			return "addFollowers"
+		}
+	}
+	// Views / Plays
+	for _, kw := range []string{"play_cnt", "play_count", "item_play", "video_play", "play_num", "view_cnt", "view_count", "vv", "播放量", "作品播放", "视频播放"} {
+		if strings.Contains(k, kw) {
+			return "views"
+		}
+	}
+	// Likes / Diggs
+	for _, kw := range []string{"digg_cnt", "digg_count", "like_cnt", "like_count", "item_digg", "digg_num", "点赞", "获赞"} {
+		if strings.Contains(k, kw) {
+			return "likes"
+		}
+	}
+	return ""
+}
+
+func recordDailyMetric(trendMap map[string]*dailyPointAcc, dateKey, metric string, val int64) {
+	if dateKey == "" || metric == "" {
+		return
+	}
+	acc, ok := trendMap[dateKey]
+	if !ok {
+		acc = &dailyPointAcc{}
+		trendMap[dateKey] = acc
+	}
+	switch metric {
+	case "netFollowers":
+		if !acc.HasNewFollowers || (acc.NewFollowers == 0 && val != 0) {
+			acc.NewFollowers = val
+			acc.HasNewFollowers = true
+		}
+	case "addFollowers":
+		if !acc.HasAddFollowers || (acc.AddFollowers == 0 && val != 0) {
+			acc.AddFollowers = val
+			acc.HasAddFollowers = true
+		}
+	case "cancelFollowers":
+		if !acc.HasCancel || (acc.CancelFollowers == 0 && val != 0) {
+			acc.CancelFollowers = val
+			acc.HasCancel = true
+		}
+	case "views":
+		if !acc.HasViews || (acc.Views == 0 && val != 0) {
+			acc.Views = val
+			acc.HasViews = true
+		}
+	case "likes":
+		if !acc.HasLikes || (acc.Likes == 0 && val != 0) {
+			acc.Likes = val
+			acc.HasLikes = true
+		}
+	}
+}
+
+func parseDailyTrendJSONBytes(raw []byte, trendMap map[string]*dailyPointAcc, summaryDelta7d *int64) {
+	obj, err := decodeJSONMap(raw)
+	if err != nil {
+		return
+	}
+	walkTrendNode(obj, "", trendMap, summaryDelta7d, 0)
+}
+
+func walkTrendNode(node any, metricCtx string, trendMap map[string]*dailyPointAcc, summaryDelta7d *int64, depth int) {
+	if depth > 7 || node == nil {
+		return
+	}
+	switch cur := node.(type) {
+	case []any:
+		for _, elem := range cur {
+			walkTrendNode(elem, metricCtx, trendMap, summaryDelta7d, depth+1)
+		}
+	case map[string]any:
+		// 1. Check if this map carries a descriptor label identifying the metric for its child arrays
+		localCtx := metricCtx
+		for _, descKey := range []string{"metric_name", "metric_key", "indicator", "key", "name", "title", "metric", "label", "type"} {
+			if s, ok := cur[descKey].(string); ok {
+				if c := classifyTrendMetric(s); c != "" {
+					localCtx = c
+					break
+				}
+			}
+		}
+
+		// 2. Check if this map itself is a single daily data point {date: "...", value/net_fans_cnt/...: N}
+		dateKey := ""
+		for _, dk := range []string{"date", "date_str", "stat_date", "day", "dt", "date_time", "time", "timestamp", "x", "label"} {
+			if v, exists := cur[dk]; exists {
+				if norm := normalizeDateKey(v); norm != "" {
+					dateKey = norm
+					break
+				}
+			}
+		}
+		if dateKey != "" {
+			matchedField := false
+			for k, v := range cur {
+				if m := classifyTrendMetric(k); m != "" {
+					if n, ok := getSignedInt64(v); ok {
+						recordDailyMetric(trendMap, dateKey, m, n)
+						matchedField = true
+					}
+				}
+			}
+			if !matchedField && localCtx != "" {
+				for _, vk := range []string{"value", "val", "count", "cnt", "num", "metric_value", "y", "number", "score", "total"} {
+					if v, exists := cur[vk]; exists {
+						if n, ok := getSignedInt64(v); ok {
+							recordDailyMetric(trendMap, dateKey, localCtx, n)
+							break
+						}
+					}
+				}
+			}
+		}
+
+		// 3. Check for parallel date_list + value_list arrays
+		var dateArr []string
+		for _, dak := range []string{"date_list", "dates", "x_axis", "days", "time_list", "dt_list", "xAxis"} {
+			if rawArr, ok := cur[dak].([]any); ok && len(rawArr) >= 2 {
+				parsedDates := make([]string, 0, len(rawArr))
+				validCount := 0
+				for _, item := range rawArr {
+					dk := normalizeDateKey(item)
+					parsedDates = append(parsedDates, dk)
+					if dk != "" {
+						validCount++
+					}
+				}
+				if validCount >= 2 {
+					dateArr = parsedDates
+					break
+				}
+			}
+		}
+		if len(dateArr) >= 2 {
+			for k, v := range cur {
+				valArr, ok := v.([]any)
+				if !ok || len(valArr) != len(dateArr) {
+					continue
+				}
+				m := classifyTrendMetric(k)
+				if m == "" && localCtx != "" {
+					kl := strings.ToLower(k)
+					if kl == "value_list" || kl == "values" || kl == "data" || kl == "y_axis" || kl == "yaxis" || kl == "list" || kl == "series" {
+						m = localCtx
+					}
+				}
+				if m != "" {
+					for i, item := range valArr {
+						if dateArr[i] != "" {
+							if n, ok := getSignedInt64(item); ok {
+								recordDailyMetric(trendMap, dateArr[i], m, n)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 4. Capture summary 7-day net followers if present outside daily rows
+		if dateKey == "" && summaryDelta7d != nil {
+			for k, v := range cur {
+				m := classifyTrendMetric(k)
+				if m == "netFollowers" || m == "addFollowers" {
+					if n, ok := getSignedInt64(v); ok && n != 0 {
+						if *summaryDelta7d == 0 || m == "netFollowers" {
+							*summaryDelta7d = n
+						}
+					}
+				}
+			}
+		}
+
+		// 5. Recurse into child maps/arrays, passing key-derived metric context
+		for k, v := range cur {
+			switch v.(type) {
+			case map[string]any, []any:
+				nextCtx := localCtx
+				if km := classifyTrendMetric(k); km != "" {
+					nextCtx = km
+				}
+				walkTrendNode(v, nextCtx, trendMap, summaryDelta7d, depth+1)
+			}
+		}
+	}
+}
+
+func parseNetFollowersFromText(text string) (int64, bool) {
+	if text == "" {
+		return 0, false
+	}
+	m := reNetFansDOM.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, false
+	}
+	if len(m) > 2 {
+		if m[2] == "万" {
+			f *= 10000
+		} else if m[2] == "亿" {
+			f *= 100000000
+		}
+	}
+	return int64(f), true
+}
+
+func hasFollowerTrendData(trendMap map[string]*dailyPointAcc) bool {
+	for _, acc := range trendMap {
+		if acc.HasNewFollowers || acc.HasAddFollowers {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDailyTrendSlice(trendMap map[string]*dailyPointAcc, summaryDelta7d int64) ([]map[string]any, int64) {
+	if len(trendMap) == 0 {
+		return nil, summaryDelta7d
+	}
+	keys := make([]string, 0, len(trendMap))
+	for k := range trendMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > 14 {
+		keys = keys[len(keys)-14:]
+	}
+
+	points := make([]map[string]any, 0, len(keys))
+	var delta7d int64
+	start7 := len(keys) - 7
+	if start7 < 0 {
+		start7 = 0
+	}
+
+	for idx, dk := range keys {
+		acc := trendMap[dk]
+		netFans := acc.NewFollowers
+		if !acc.HasNewFollowers && acc.HasAddFollowers {
+			netFans = acc.AddFollowers
+			if acc.HasCancel {
+				netFans -= acc.CancelFollowers
+			}
+		}
+		if idx >= start7 {
+			delta7d += netFans
+		}
+		shortDate := dk
+		if len(dk) == 10 {
+			shortDate = dk[5:] // "MM-DD"
+		}
+		points = append(points, map[string]any{
+			"date":         shortDate,
+			"views":        acc.Views,
+			"newFollowers": netFans,
+			"likes":        acc.Likes,
+		})
+	}
+
+	if delta7d == 0 && summaryDelta7d != 0 {
+		delta7d = summaryDelta7d
+	}
+	return points, delta7d
 }
 
 // PublishVideo uploads video + dual covers + metadata via Douyin Creator Center.
