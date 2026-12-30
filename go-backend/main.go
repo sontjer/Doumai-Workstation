@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -13,10 +14,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"doupulse-local/internal/ai"
@@ -129,6 +133,46 @@ func openLocalBrowser(localURL string) {
 		cmd = exec.Command("xdg-open", localURL)
 	}
 	_ = cmd.Start()
+}
+
+type safeMultiWriter struct {
+	writers []io.Writer
+}
+
+func (w safeMultiWriter) Write(p []byte) (int, error) {
+	for _, wr := range w.writers {
+		if wr != nil {
+			_, _ = wr.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func setupLogging(dataDir string) (io.Writer, func()) {
+	_ = os.MkdirAll(dataDir, 0o750)
+	logPath := filepath.Join(dataDir, "doupulse.log")
+	if info, err := os.Stat(logPath); err == nil && info.Size() > 2*1024*1024 {
+		_ = os.Truncate(logPath, 0)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		w := safeMultiWriter{writers: []io.Writer{os.Stderr}}
+		log.SetOutput(w)
+		return w, func() {}
+	}
+	w := safeMultiWriter{writers: []io.Writer{f, os.Stderr}}
+	log.SetOutput(w)
+	return w, func() { _ = f.Close() }
+}
+
+func isAlreadyRunning(localURL string) bool {
+	client := &http.Client{Timeout: 450 * time.Millisecond}
+	resp, err := client.Get(localURL + "/api/health")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func isLoopbackHost(host string) bool {
@@ -304,6 +348,18 @@ func main() {
 		dataDir = "./data"
 	}
 	chromiumPath := os.Getenv("DOUPULSE_CHROMIUM_PATH")
+	localURL := "http://" + addr
+
+	// Single-instance wakeup: if DouPulse is already running locally, reopen browser and exit cleanly
+	if isAlreadyRunning(localURL) {
+		if !*noBrowser {
+			openLocalBrowser(localURL)
+		}
+		return
+	}
+
+	logWriter, closeLog := setupLogging(dataDir)
+	defer closeLog()
 
 	store, err := db.Open(dataDir)
 	if err != nil {
@@ -383,9 +439,19 @@ func main() {
 		}
 	}()
 
+	shutdownCh := make(chan struct{}, 1)
+	triggerShutdown := func() {
+		select {
+		case shutdownCh <- struct{}{}:
+		default:
+		}
+	}
+
 	gin.SetMode(gin.ReleaseMode)
+	gin.DefaultWriter = logWriter
+	gin.DefaultErrorWriter = logWriter
 	r := gin.New()
-	r.Use(gin.Logger(), gin.Recovery())
+	r.Use(gin.LoggerWithWriter(logWriter), gin.RecoveryWithWriter(logWriter))
 
 	// Strict loopback CORS + cross-site request guard (prevents external websites from invoking local APIs)
 	r.Use(func(c *gin.Context) {
@@ -1049,6 +1115,18 @@ func main() {
 		api.GET("/go-backend/files", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"files": []string{}})
 		})
+
+		api.POST("/system/shutdown", func(c *gin.Context) {
+			if !isLoopbackClient(c) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "仅允许从本机页面退出本地服务"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true, "message": "本地服务正在安全退出，可直接关闭此网页。"})
+			go func() {
+				time.Sleep(250 * time.Millisecond)
+				triggerShutdown()
+			}()
+		})
 	}
 
 	// Serve embedded single-binary React frontend from embeddedWebFS (go-backend/web)
@@ -1074,7 +1152,6 @@ func main() {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
 	})
 
-	localURL := "http://" + addr
 	log.Printf("DouPulse Studio standalone app running at %s", localURL)
 	if !*noBrowser {
 		go func() {
@@ -1088,7 +1165,26 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		select {
+		case <-sigCh:
+			log.Printf("received interrupt signal, shutting down...")
+		case <-shutdownCh:
+			log.Printf("received shutdown request from local UI, shutting down...")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	if store.Conn != nil {
+		_ = store.Conn.Close()
+	}
+	log.Printf("DouPulse Studio exited cleanly.")
 }

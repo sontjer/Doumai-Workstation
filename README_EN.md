@@ -77,7 +77,10 @@ Once built, double-click:
 release\doupulse-windows-amd64.exe
 ```
 
-It starts locally at `http://127.0.0.1:8088`, opens your browser automatically, and stores its SQLite database and browser profile in `./data/`.
+By default, the Windows executable launches silently in the background (no console window) at `http://127.0.0.1:8088` and opens your browser automatically:
+- **Single-Instance Wakeup**: If you close the browser tab, double-clicking `doupulse-windows-amd64.exe` again immediately reopens the dashboard without spawning duplicate processes.
+- **Graceful Exit**: Click **退出本地服务** at the bottom-left of the sidebar to stop the background server cleanly.
+- **Logs & Debug Mode**: Logs are written automatically to `./data/doupulse.log`. To build with a visible console window for debugging, run `.\scripts\build-standalone.ps1 -Console`.
 
 #### macOS / Linux
 

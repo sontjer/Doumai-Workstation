@@ -171,4 +171,9 @@ export const studioApi = {
     requestJson<{ path: string; content: string }>(
       `/api/go-backend/file?path=${encodeURIComponent(relPath)}`
     ),
+
+  shutdownLocalServer: () =>
+    requestJson<{ ok: boolean; message: string }>('/api/system/shutdown', {
+      method: 'POST',
+    }),
 };

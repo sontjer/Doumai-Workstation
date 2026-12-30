@@ -1,3 +1,7 @@
+param(
+  [switch]$Console
+)
+
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -28,7 +32,14 @@ if (Test-Path $WebDir) {
 New-Item -ItemType Directory -Force -Path $WebDir | Out-Null
 Copy-Item -Recurse -Force (Join-Path $DistDir "*") $WebDir
 
-Write-Host "[3/3] Compiling standalone Windows executable (doupulse.exe)..."
+$LdFlags = "-s -w -H=windowsgui"
+$ModeLabel = "silent background mode (no console window)"
+if ($Console) {
+  $LdFlags = "-s -w"
+  $ModeLabel = "debug console mode"
+}
+
+Write-Host "[3/3] Compiling standalone Windows executable ($ModeLabel)..."
 Set-Location (Join-Path $RootDir "go-backend")
 go mod tidy
 if ($LASTEXITCODE -ne 0) {
@@ -38,7 +49,7 @@ if ($LASTEXITCODE -ne 0) {
 $OutBin = Join-Path $OutDir "doupulse-windows-amd64.exe"
 $env:GOOS = "windows"
 $env:GOARCH = "amd64"
-go build -ldflags="-s -w" -o $OutBin .
+go build -ldflags="$LdFlags" -o $OutBin .
 if ($LASTEXITCODE -ne 0) {
   throw "go build failed with exit code $LASTEXITCODE"
 }
@@ -46,4 +57,9 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host ""
 Write-Host "Done! Standalone executable created:"
 Write-Host "  $OutBin"
-Write-Host "Double-click doupulse-windows-amd64.exe to launch DouPulse Studio locally."
+if ($Console) {
+  Write-Host "Built with console window enabled for debugging."
+} else {
+  Write-Host "Runs silently without a CMD window. Logs are saved to ./data/doupulse.log."
+  Write-Host "Double-click again anytime to reopen the browser, or click '退出本地服务' in the sidebar to stop."
+}

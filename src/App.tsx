@@ -5,6 +5,7 @@ import {
   Menu,
   MessageSquare,
   Plus,
+  Power,
   Server,
   SlidersHorizontal,
   UploadCloud,
@@ -54,6 +55,9 @@ export default function App() {
   const [editingTask, setEditingTask] = useState<PublishTask | null>(null);
   const [commentVideoFilter, setCommentVideoFilter] = useState<string>('all');
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [confirmShutdown, setConfirmShutdown] = useState(false);
+  const [shuttingDown, setShuttingDown] = useState(false);
+  const [serverStopped, setServerStopped] = useState(false);
 
   const notify = useCallback(
     (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
@@ -95,6 +99,19 @@ export default function App() {
       notify(err instanceof Error ? err.message : '同步数据失败', 'error');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleShutdownLocalServer = async () => {
+    setShuttingDown(true);
+    try {
+      await studioApi.shutdownLocalServer();
+      setServerStopped(true);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '退出本地服务失败', 'error');
+      setConfirmShutdown(false);
+    } finally {
+      setShuttingDown(false);
     }
   };
 
@@ -187,9 +204,9 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Bottom Creator Profile Trigger */}
+        {/* Bottom Creator Profile Trigger & Local Engine Exit */}
         {state && (
-          <div className="p-3 border-t border-white/[0.08]">
+          <div className="p-3 border-t border-white/[0.08] space-y-2">
             <button
               type="button"
               onClick={() => setConnectModalOpen(true)}
@@ -209,6 +226,38 @@ export default function App() {
                 </div>
               </div>
             </button>
+
+            {state.bridgeConfig.mode === 'go-local' && (
+              confirmShutdown ? (
+                <div className="flex items-center gap-1.5 px-1">
+                  <button
+                    type="button"
+                    disabled={shuttingDown}
+                    onClick={() => void handleShutdownLocalServer()}
+                    className="flex-1 py-1.5 rounded-md text-[11px] font-medium bg-[#FE2C55] hover:bg-[#E0244A] text-white transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {shuttingDown ? '正在退出...' : '确认退出'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={shuttingDown}
+                    onClick={() => setConfirmShutdown(false)}
+                    className="px-2.5 py-1.5 rounded-md text-[11px] text-[#94A3B8] hover:text-white bg-white/[0.05] hover:bg-white/[0.08] transition-colors cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmShutdown(true)}
+                  className="w-full flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg text-[11px] text-[#64748B] hover:text-[#FCA5A5] hover:bg-[#EF4444]/10 transition-colors cursor-pointer"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  <span>退出本地服务</span>
+                </button>
+              )
+            )}
           </div>
         )}
       </aside>
@@ -384,6 +433,22 @@ export default function App() {
               {t.text}
             </div>
           ))}
+        </div>
+      )}
+      {/* Clean Local Shutdown Confirmation Screen */}
+      {serverStopped && (
+        <div className="fixed inset-0 z-50 bg-[#0B0D11]/95 backdrop-blur-md flex items-center justify-center p-6">
+          <div className="max-w-sm w-full bg-[#131720] border border-white/[0.1] rounded-xl p-7 text-center space-y-4">
+            <div className="w-11 h-11 rounded-full bg-[#22C55E]/15 text-[#22C55E] flex items-center justify-center mx-auto">
+              <Power className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-base font-semibold text-white">本地服务已安全退出</h2>
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                后台进程与本地数据库已关闭，现在可以直接关闭此浏览器标签页。下次使用时再次双击 <span className="font-mono text-[#E2E8F0]">doupulse-windows-amd64.exe</span> 即可。
+              </p>
+            </div>
+          </div>
         </div>
       )}
     </div>

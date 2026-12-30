@@ -77,7 +77,10 @@ cd Doumai-Workstation-main
 release\doupulse-windows-amd64.exe
 ```
 
-程序会自动启动本地服务 `http://127.0.0.1:8088` 并打开浏览器，本地数据库与浏览器登录态保存在同目录 `./data/` 下。
+程序默认以**无黑框静默后台模式**启动本地服务 `http://127.0.0.1:8088` 并自动打开浏览器：
+- **随时重新唤起**：关闭浏览器标签页后，再次双击 `doupulse-windows-amd64.exe` 会直接重新打开工作台，不会重复启动进程。
+- **一键优雅退出**：在网页左下角侧边栏点击「退出本地服务」即可安全停止后台进程。
+- **日志与调试**：运行日志自动写入 `./data/doupulse.log`；如需带命令行窗口调试，可运行 `.\scripts\build-standalone.ps1 -Console` 编译调试版。
 
 #### macOS / Linux
 
