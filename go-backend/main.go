@@ -129,6 +129,116 @@ func openLocalBrowser(localURL string) {
 	_ = cmd.Start()
 }
 
+func toInt64(v any) int64 {
+	switch val := v.(type) {
+	case int64:
+		return val
+	case int:
+		return int64(val)
+	case float64:
+		return int64(val)
+	case json.Number:
+		if n, err := val.Int64(); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func applySyncedCreator(state *StudioState, synced *douyin.SyncedCreatorResult, mode string) {
+	if state == nil || synced == nil {
+		return
+	}
+	now := time.Now()
+	prevFollowers := toInt64(state.Account["followers"])
+	prevMode, _ := state.Account["connectionMode"].(string)
+	prevID, _ := state.Account["douyinId"].(string)
+
+	var totalViews int64
+	var totalEngagements int64
+	videos := synced.Videos
+	if videos == nil {
+		videos = []map[string]any{}
+	}
+	comments := synced.Comments
+	if comments == nil {
+		comments = []map[string]any{}
+	}
+	for _, v := range videos {
+		views := toInt64(v["views"])
+		likes := toInt64(v["likes"])
+		cmts := toInt64(v["commentsCount"])
+		shares := toInt64(v["shares"])
+		totalViews += views
+		totalEngagements += likes + cmts + shares
+	}
+
+	engRate := 0.0
+	if totalViews > 0 {
+		engRate = float64(int((float64(totalEngagements)/float64(totalViews))*10000)) / 100.0
+	}
+
+	followersDelta := int64(0)
+	if prevMode != "demo" && prevID == synced.DouyinID && synced.Followers > prevFollowers {
+		followersDelta = synced.Followers - prevFollowers
+	}
+
+	signature := strings.TrimSpace(synced.Signature)
+	if signature == "" {
+		signature = "已通过本机浏览器同步抖音创作者中心数据"
+	}
+
+	// Build a clean 7-day trend anchored on today's synced snapshot (never retain demo numbers)
+	dailyTrend := make([]map[string]any, 0, 7)
+	for i := 6; i >= 0; i-- {
+		d := now.AddDate(0, 0, -i).Format("01-02")
+		if i == 0 {
+			dailyTrend = append(dailyTrend, map[string]any{
+				"date":         d,
+				"views":        totalViews,
+				"newFollowers": followersDelta,
+				"likes":        synced.TotalLikes,
+			})
+		} else {
+			dailyTrend = append(dailyTrend, map[string]any{
+				"date":         d,
+				"views":        int64(0),
+				"newFollowers": int64(0),
+				"likes":        int64(0),
+			})
+		}
+	}
+
+	cookieNote := fmt.Sprintf("已同步本机抖音会话（%d 项 Cookie，自动持久化）", synced.CookieCount)
+	if mode == "cookie" {
+		cookieNote = fmt.Sprintf("已验证导入的抖音 Cookie（%d 项会话凭证）", synced.CookieCount)
+	}
+
+	state.Account = map[string]any{
+		"id":               "dy_" + synced.DouyinID,
+		"connected":        true,
+		"connectionMode":   mode,
+		"nickname":         synced.Nickname,
+		"douyinId":         synced.DouyinID,
+		"avatar":           synced.Avatar,
+		"signature":        signature,
+		"verifiedLabel":    synced.VerifiedLabel,
+		"region":           "抖音创作者中心",
+		"followers":        synced.Followers,
+		"followersDelta7d": followersDelta,
+		"following":        synced.Following,
+		"totalLikes":       synced.TotalLikes,
+		"totalViews7d":     totalViews,
+		"engagementRate":   engRate,
+		"videoCount":       synced.VideoCount,
+		"lastSyncedAt":     now.UTC().Format(time.RFC3339),
+		"cookieMasked":     cookieNote,
+		"dailyTrend":       dailyTrend,
+	}
+	state.Videos = videos
+	state.Comments = comments
+}
+
 func main() {
 	addrFlag := flag.String("addr", "", "Local listen address (default 127.0.0.1:8088)")
 	dataDirFlag := flag.String("data", "", "Local SQLite & browser profile directory (default ./data)")
@@ -279,34 +389,45 @@ func main() {
 
 		api.POST("/account/connect", func(c *gin.Context) {
 			var body struct {
-				Mode     string `json:"mode"`
-				Cookie   string `json:"cookie"`
-				Nickname string `json:"nickname"`
-				DouyinID string `json:"douyinId"`
+				Mode   string `json:"mode"`
+				Cookie string `json:"cookie"`
 			}
 			if err := c.ShouldBindJSON(&body); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数无效"})
 				return
 			}
-			mu.Lock()
 			if body.Mode == "demo" {
+				mu.Lock()
 				state = defaultStudioState(addr, dataDir)
-			} else {
-				state.Account["connected"] = true
-				state.Account["connectionMode"] = "cookie"
-				if strings.TrimSpace(body.Nickname) != "" {
-					state.Account["nickname"] = strings.TrimSpace(body.Nickname)
-				}
-				if strings.TrimSpace(body.DouyinID) != "" {
-					state.Account["douyinId"] = strings.TrimSpace(body.DouyinID)
-				}
-				state.Account["cookieMasked"] = "Cookie 已保存至本机 Go 进程"
-				state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+				_ = store.SetJSON("studio_state", state)
+				acc := state.Account
+				mu.Unlock()
+				c.JSON(http.StatusOK, gin.H{"account": acc, "message": "已切换为示范创作者数据"})
+				return
 			}
+
+			if strings.TrimSpace(body.Cookie) == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "请粘贴有效的抖音创作者中心 Cookie"})
+				return
+			}
+
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+			defer cancel()
+			synced, err := rodEngine.ImportCookieAndSync(ctx, body.Cookie)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+
+			mu.Lock()
+			applySyncedCreator(&state, synced, "cookie")
 			_ = store.SetJSON("studio_state", state)
 			acc := state.Account
 			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"account": acc, "message": "账号状态已更新"})
+			c.JSON(http.StatusOK, gin.H{
+				"account": acc,
+				"message": fmt.Sprintf("Cookie 验证成功，已自动读取 UP 主「%s」的真实数据。", synced.Nickname),
+			})
 		})
 
 		api.POST("/account/disconnect", func(c *gin.Context) {
@@ -319,38 +440,106 @@ func main() {
 			c.JSON(http.StatusOK, gin.H{"account": acc, "message": "已断开账号连接"})
 		})
 
+		type qrJob struct {
+			SessionID string `json:"sessionId"`
+			Status    string `json:"status"` // waiting | syncing | confirmed | failed
+			Message   string `json:"message"`
+			Error     string `json:"error,omitempty"`
+		}
+		var qrMu sync.RWMutex
+		qrJobs := map[string]*qrJob{}
+
 		api.POST("/account/qr/init", func(c *gin.Context) {
 			sessionID := fmt.Sprintf("qr_%d", time.Now().UnixMilli())
-			go func() {
+			job := &qrJob{
+				SessionID: sessionID,
+				Status:    "waiting",
+				Message:   "正在启动本机浏览器打开抖音创作者中心...",
+			}
+			qrMu.Lock()
+			qrJobs[sessionID] = job
+			qrMu.Unlock()
+
+			go func(id string) {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 				defer cancel()
-				_ = rodEngine.OpenQRLoginSession(ctx)
-			}()
+				synced, err := rodEngine.OpenQRLoginAndSync(ctx, func(st, msg string) {
+					qrMu.Lock()
+					if j, ok := qrJobs[id]; ok {
+						j.Status = st
+						j.Message = msg
+					}
+					qrMu.Unlock()
+				})
+				if err != nil {
+					qrMu.Lock()
+					if j, ok := qrJobs[id]; ok {
+						j.Status = "failed"
+						j.Error = err.Error()
+						j.Message = err.Error()
+					}
+					qrMu.Unlock()
+					return
+				}
+
+				mu.Lock()
+				applySyncedCreator(&state, synced, "qr")
+				_ = store.SetJSON("studio_state", state)
+				mu.Unlock()
+
+				qrMu.Lock()
+				if j, ok := qrJobs[id]; ok {
+					j.Status = "confirmed"
+					j.Message = fmt.Sprintf("登录成功！已自动同步 UP 主「%s」（粉丝 %d，作品 %d 条）", synced.Nickname, synced.Followers, len(synced.Videos))
+				}
+				qrMu.Unlock()
+			}(sessionID)
+
 			c.JSON(http.StatusOK, gin.H{
 				"sessionId":        sessionID,
 				"status":           "waiting",
+				"mode":             "go-rod-browser",
 				"expiresInSec":     180,
 				"creatorPortalUrl": douyin.CreatorHomeURL,
 			})
 		})
 
+		api.GET("/account/qr/status", func(c *gin.Context) {
+			id := c.Query("sessionId")
+			qrMu.RLock()
+			job, ok := qrJobs[id]
+			var snapshot qrJob
+			if ok && job != nil {
+				snapshot = *job
+			}
+			qrMu.RUnlock()
+			if !ok {
+				c.JSON(http.StatusNotFound, gin.H{"error": "扫码会话不存在或已过期"})
+				return
+			}
+			mu.RLock()
+			acc := state.Account
+			mu.RUnlock()
+			c.JSON(http.StatusOK, gin.H{
+				"sessionId": snapshot.SessionID,
+				"status":    snapshot.Status,
+				"message":   snapshot.Message,
+				"error":     snapshot.Error,
+				"account":   acc,
+			})
+		})
+
 		api.POST("/account/qr/confirm", func(c *gin.Context) {
-			var body struct {
-				Nickname string `json:"nickname"`
-				DouyinID string `json:"douyinId"`
+			// Manual fallback triggers a live sync using saved Chromium profile cookies
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 45*time.Second)
+			defer cancel()
+			synced, err := rodEngine.SyncWithSavedSession(ctx, nil)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
 			}
-			_ = c.ShouldBindJSON(&body)
 			mu.Lock()
-			state.Account["connected"] = true
-			state.Account["connectionMode"] = "qr"
-			if strings.TrimSpace(body.Nickname) != "" {
-				state.Account["nickname"] = strings.TrimSpace(body.Nickname)
-			}
-			if strings.TrimSpace(body.DouyinID) != "" {
-				state.Account["douyinId"] = strings.TrimSpace(body.DouyinID)
-			}
-			state.Account["cookieMasked"] = "抖音扫码会话已激活（本地 Rod 持久化）"
-			state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+			applySyncedCreator(&state, synced, "qr")
 			_ = store.SetJSON("studio_state", state)
 			acc := state.Account
 			mu.Unlock()
@@ -358,12 +547,34 @@ func main() {
 		})
 
 		api.POST("/account/sync", func(c *gin.Context) {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+			defer cancel()
+			synced, err := rodEngine.SyncWithSavedSession(ctx, nil)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
 			mu.Lock()
-			state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+			prevFollowers := toInt64(state.Account["followers"])
+			prevLikes := toInt64(state.Account["totalLikes"])
+			modeStr, _ := state.Account["connectionMode"].(string)
+			if modeStr == "" || modeStr == "demo" {
+				modeStr = "qr"
+			}
+			applySyncedCreator(&state, synced, modeStr)
 			_ = store.SetJSON("studio_state", state)
 			s := state
 			cfg := aiConfig
 			mu.Unlock()
+
+			dFollowers := synced.Followers - prevFollowers
+			if dFollowers < 0 {
+				dFollowers = 0
+			}
+			dLikes := synced.TotalLikes - prevLikes
+			if dLikes < 0 {
+				dLikes = 0
+			}
 			c.JSON(http.StatusOK, gin.H{
 				"state": gin.H{
 					"account":      s.Account,
@@ -373,7 +584,7 @@ func main() {
 					"bridgeConfig": s.BridgeConfig,
 					"aiConfig":     buildPublicAIConfig(cfg),
 				},
-				"syncedDelta": gin.H{"views": 0, "likes": 0, "followers": 0},
+				"syncedDelta": gin.H{"views": 0, "likes": dLikes, "followers": dFollowers},
 			})
 		})
 

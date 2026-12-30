@@ -118,13 +118,33 @@ async function bootstrap() {
     res.json({
       sessionId,
       status: session.status,
+      mode: 'preview',
       expiresInSec: 180,
       creatorPortalUrl: 'https://creator.douyin.com/',
     });
   });
 
+  app.get('/api/account/qr/status', (req, res) => {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+    const session = qrSessions.get(sessionId);
+    if (!session) {
+      res.status(404).json({ error: '二维码会话不存在或已过期，请重新启动扫码。' });
+      return;
+    }
+    res.json({
+      sessionId: session.sessionId,
+      status: session.status,
+      mode: 'preview',
+      message:
+        session.status === 'confirmed'
+          ? '预览模式扫码会话已确认。'
+          : '当前运行在云端预览环境；真实抖音扫码自动拉取账号数据需在本地独立程序（doupulse.exe）中运行。',
+      account: getPublicState().account,
+    });
+  });
+
   app.post('/api/account/qr/confirm', (req, res) => {
-    const { sessionId, nickname, douyinId } = req.body ?? {};
+    const { sessionId } = req.body ?? {};
     const session = typeof sessionId === 'string' ? qrSessions.get(sessionId) : undefined;
     if (!session) {
       res.status(404).json({ error: '二维码会话不存在或已过期，请重新生成。' });
@@ -134,13 +154,7 @@ async function bootstrap() {
     const account = updateAccount((acc) => {
       acc.connected = true;
       acc.connectionMode = 'qr';
-      if (typeof nickname === 'string' && nickname.trim()) {
-        acc.nickname = nickname.trim().slice(0, 40);
-      }
-      if (typeof douyinId === 'string' && douyinId.trim()) {
-        acc.douyinId = douyinId.trim().slice(0, 40);
-      }
-      acc.cookieMasked = '抖音扫码会话已激活（本地 Rod 浏览器持久化凭证）';
+      acc.cookieMasked = '云端预览模拟会话（在本地 doupulse.exe 中将自动同步真实抖音账号）';
       acc.lastSyncedAt = new Date().toISOString();
     });
     res.json({ account, status: 'confirmed' });

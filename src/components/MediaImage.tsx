@@ -9,9 +9,9 @@ interface MediaImageProps {
 }
 
 export function MediaImage({ src, alt, className = '', fallbackLabel }: MediaImageProps) {
-  const [failed, setFailed] = useState(false);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-  if (!src || failed) {
+  if (!src || failedSrc === src) {
     return (
       <div
         className={`flex flex-col items-center justify-center bg-gradient-to-br from-[#1A202C] via-[#131720] to-[#0B0D11] text-[#64748B] select-none ${className}`}
@@ -33,7 +33,7 @@ export function MediaImage({ src, alt, className = '', fallbackLabel }: MediaIma
       src={src}
       alt={alt}
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
       className={className}
     />
   );

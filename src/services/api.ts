@@ -32,8 +32,6 @@ export const studioApi = {
   connectAccount: (payload: {
     mode: 'cookie' | 'demo';
     cookie?: string;
-    nickname?: string;
-    douyinId?: string;
   }) =>
     requestJson<{ account: CreatorAccount; message: string }>('/api/account/connect', {
       method: 'POST',
@@ -49,11 +47,22 @@ export const studioApi = {
     requestJson<{
       sessionId: string;
       status: string;
+      mode?: 'go-rod-browser' | 'preview';
       expiresInSec: number;
       creatorPortalUrl: string;
     }>('/api/account/qr/init', { method: 'POST' }),
 
-  confirmQrSession: (payload: { sessionId: string; nickname?: string; douyinId?: string }) =>
+  getQrStatus: (sessionId: string) =>
+    requestJson<{
+      sessionId: string;
+      status: 'waiting' | 'syncing' | 'confirmed' | 'failed' | 'expired';
+      mode?: 'go-rod-browser' | 'preview';
+      message: string;
+      error?: string;
+      account?: CreatorAccount;
+    }>(`/api/account/qr/status?sessionId=${encodeURIComponent(sessionId)}`),
+
+  confirmQrSession: (payload: { sessionId: string }) =>
     requestJson<{ account: CreatorAccount; status: string }>('/api/account/qr/confirm', {
       method: 'POST',
       body: JSON.stringify(payload),
