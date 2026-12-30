@@ -2518,8 +2518,9 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 		const snippets = [];
 		if (fullContent.length > 0) snippets.push(fullContent.slice(0, 24));
 		if (fullContent.length > 10) snippets.push(fullContent.slice(0, 12));
+		if (fullContent.length > 5) snippets.push(fullContent.slice(0, 6));
 		const plain = fullContent.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
-		if (plain.length >= 6) snippets.push(plain.slice(0, 14));
+		if (plain.length >= 4) snippets.push(plain.slice(0, 14));
 
 		// Clear prior tags
 		document.querySelectorAll('[data-dp-reply-row]').forEach(el => el.removeAttribute('data-dp-reply-row'));
@@ -2534,22 +2535,25 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 		};
 
 		const candidates = [];
+		let replyBtnCount = 0;
 		const all = Array.from(document.querySelectorAll('button, [role="button"], span, div, a'));
 		for (const el of all) {
 			if (el.children.length > 2) continue;
 			const txt = norm(el.innerText);
-			if (txt !== '回复') continue;
+			if (txt !== '回复' && !/^回复\s*[(\（]?\d+[)\）]?$/.test(txt)) continue;
 			if (!isVisible(el)) continue;
+			replyBtnCount++;
 
+			const minLen = Math.min(fullContent.length, 4);
 			let card = el.parentElement;
 			let matchedCard = null;
-			for (let depth = 0; depth < 10 && card && card !== document.body; depth++) {
+			for (let depth = 0; depth < 12 && card && card !== document.body; depth++) {
 				const cardTxt = norm(card.innerText);
-				if (cardTxt.length >= fullContent.length && cardTxt.length <= 1600) {
+				if (cardTxt.length >= minLen && cardTxt.length <= 2200) {
 					const cardPlain = cardTxt.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
 					let contentHit = false;
 					for (const sn of snippets) {
-						if (sn && (cardTxt.includes(sn) || (plain.length >= 6 && cardPlain.includes(sn)))) {
+						if (sn && (cardTxt.includes(sn) || (plain.length >= 4 && cardPlain.includes(sn)))) {
 							contentHit = true;
 							break;
 						}
@@ -2568,12 +2572,13 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 				if (cardTxt.includes(fullContent)) score += 500;
 				const authorHit = Boolean(author && cardTxt.includes(author));
 				if (authorHit) score += 300;
+				if (txt === '回复') score += 50;
 				candidates.push({ btn: el, card: matchedCard, score, authorHit, cardLen: cardTxt.length });
 			}
 		}
 
 		if (candidates.length === 0) {
-			return JSON.stringify({ found: false });
+			return JSON.stringify({ found: false, replyBtnCount });
 		}
 		candidates.sort((a, b) => b.score - a.score);
 		const best = candidates[0];
@@ -2584,7 +2589,8 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 			found: true,
 			authorHit: best.authorHit,
 			cardLen: best.cardLen,
-			candidateCount: candidates.length
+			candidateCount: candidates.length,
+			replyBtnCount
 		});
 	}`
 
@@ -2593,6 +2599,7 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 		AuthorHit      bool `json:"authorHit"`
 		CardLen        int  `json:"cardLen"`
 		CandidateCount int  `json:"candidateCount"`
+		ReplyBtnCount  int  `json:"replyBtnCount"`
 	}
 
 	tryLocate := func() (locateResult, bool) {
@@ -2610,73 +2617,372 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 	locRes, found := tryLocate()
 	if found {
 		appendAction("locate_initial:hit")
+	} else {
+		appendAction(fmt.Sprintf("locate_initial:miss(replyBtns=%d)", locRes.ReplyBtnCount))
 	}
 
-	// Strategy B: Switch to the target video via "选择作品" / "切换作品" modal if not visible on default video
+	// Strategy B: Switch to the target video via "选择作品" / "切换作品" modal using native CDP clicks,
+	// visible dialog filtering, long-caption matching (>240 chars), modal search, and scrolling.
 	if !found && strings.TrimSpace(payload.VideoTitle) != "" {
-		selectVideoJS := `async (videoTitle) => {
-			const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-			const actions = [];
-			const btns = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
-			let opened = false;
-			for (const el of btns) {
+		// Step B1: Tag and native-click the "选择作品" / "切换作品" button
+		tagPickerBtnJS := `() => {
+			document.querySelectorAll('[data-dp-select-work]').forEach(el => el.removeAttribute('data-dp-select-work'));
+			const isVisible = (el) => {
+				if (!el) return false;
+				const r = el.getBoundingClientRect();
+				if (r.width <= 0 || r.height <= 0) return false;
+				const st = window.getComputedStyle(el);
+				return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+			};
+			const labels = ['选择作品', '切换作品', '选择视频', '更换作品', '去选择'];
+			const all = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
+			for (const el of all) {
 				if (el.children.length > 2) continue;
 				const txt = (el.innerText || '').trim();
-				if (txt === '选择作品' || txt === '切换作品' || txt === '选择视频' || txt === '去选择') {
-					try { el.click(); actions.push('open:' + txt); opened = true; } catch (_) {}
-					break;
-				}
+				if (!labels.includes(txt)) continue;
+				if (!isVisible(el)) continue;
+				const target = el.closest('button, [role="button"]') || el;
+				target.setAttribute('data-dp-select-work', '1');
+				try { target.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+				return JSON.stringify({ found: true, label: txt, tag: (target.tagName || '').toLowerCase() });
 			}
-			if (!opened) return JSON.stringify({ switched: false, actions });
-			await sleep(1600);
-
-			const titleClean = String(videoTitle || '').trim();
-			const prefixes = [];
-			if (titleClean.length >= 12) prefixes.push(titleClean.slice(0, 12));
-			if (titleClean.length >= 6) prefixes.push(titleClean.slice(0, 6));
-			if (titleClean.length >= 3) prefixes.push(titleClean.slice(0, 3));
-
-			const roots = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="drawer"], [class*="popover"]'));
-			const scope = roots.length > 0 ? roots[roots.length - 1] : document.body;
-			const els = Array.from(scope.querySelectorAll('*'));
-			let clicked = false;
-			for (const prefix of prefixes) {
-				const matches = els.filter(el => {
-					const t = (el.innerText || '').trim();
-					return t.length >= prefix.length && t.length <= 240 && t.includes(prefix);
-				});
-				matches.sort((a, b) => a.innerText.length - b.innerText.length);
-				if (matches.length > 0) {
-					try {
-						matches[0].click();
-						if (matches[0].parentElement) matches[0].parentElement.click();
-						actions.push('pick:' + prefix);
-						clicked = true;
-						break;
-					} catch (_) {}
-				}
-			}
-			await sleep(1000);
-			const confirmBtn = Array.from(document.querySelectorAll('button')).find(b => {
-				const t = (b.innerText || '').trim();
-				return t === '确定' || t === '确认';
-			});
-			if (confirmBtn) {
-				try { confirmBtn.click(); actions.push('confirm'); } catch (_) {}
-			}
-			await sleep(2500);
-			return JSON.stringify({ switched: clicked, actions });
+			return JSON.stringify({ found: false });
 		}`
-		if evalRes, evalErr := page.Timeout(15*time.Second).Eval(selectVideoJS, payload.VideoTitle); evalErr == nil {
-			appendAction("switch_video:" + evalRes.Value.Str())
+		pickerMeta := map[string]any{}
+		if evalRes, evalErr := page.Timeout(6*time.Second).Eval(tagPickerBtnJS); evalErr == nil {
+			_ = json.Unmarshal([]byte(evalRes.Value.Str()), &pickerMeta)
 		}
+		if pickerMeta["found"] == true {
+			if pickerEl, elErr := page.Timeout(5*time.Second).Element(`[data-dp-select-work="1"]`); elErr == nil {
+				_ = pickerEl.ScrollIntoView()
+				if clickErr := pickerEl.Click(proto.InputMouseButtonLeft, 1); clickErr == nil {
+					appendAction(fmt.Sprintf("open_picker:%v", pickerMeta["label"]))
+					time.Sleep(1800 * time.Millisecond)
+
+					// Helper to find the visible modal/drawer/popover and locate the target video inside it
+					findWorkInModalJS := `(videoTitle) => {
+						document.querySelectorAll('[data-dp-work-item]').forEach(el => el.removeAttribute('data-dp-work-item'));
+						document.querySelectorAll('[data-dp-work-search]').forEach(el => el.removeAttribute('data-dp-work-search'));
+						document.querySelectorAll('[data-dp-work-dialog]').forEach(el => el.removeAttribute('data-dp-work-dialog'));
+
+						const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+						const isVisible = (el) => {
+							if (!el) return false;
+							const r = el.getBoundingClientRect();
+							if (r.width <= 0 || r.height <= 0) return false;
+							const st = window.getComputedStyle(el);
+							return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+						};
+
+						// Locate actual visible dialog/modal/drawer/popover container (ignore hidden or tiny tooltips)
+						const selector = '[role="dialog"], .semi-modal-content, .semi-sidesheet, [class*="modal"], [class*="drawer"], [class*="dialog"], [class*="popover"]';
+						const rawRoots = Array.from(document.querySelectorAll(selector)).filter(el => {
+							if (!isVisible(el)) return false;
+							const r = el.getBoundingClientRect();
+							return r.width >= 260 && r.height >= 180;
+						});
+						let scope = null;
+						let bestRootScore = -1;
+						for (const rEl of rawRoots) {
+							const txt = norm(rEl.innerText);
+							const imgs = rEl.querySelectorAll('img').length;
+							let score = imgs * 20;
+							if (txt.includes('选择作品') || txt.includes('作品')) score += 100;
+							if (txt.includes('确定') || txt.includes('确认') || txt.includes('取消')) score += 60;
+							if (rEl.getAttribute('role') === 'dialog') score += 40;
+							if (score > bestRootScore) {
+								bestRootScore = score;
+								scope = rEl;
+							}
+						}
+						if (!scope) {
+							// Fallback: look for large high-zIndex fixed overlay
+							const fixedOverlays = Array.from(document.querySelectorAll('div')).filter(el => {
+								if (!isVisible(el)) return false;
+								const st = window.getComputedStyle(el);
+								const z = parseInt(st.zIndex || '0', 10);
+								if (st.position !== 'fixed' && !(z >= 100)) return false;
+								const r = el.getBoundingClientRect();
+								return r.width >= 300 && r.height >= 220 && el.querySelectorAll('img').length >= 1;
+							});
+							if (fixedOverlays.length > 0) {
+								scope = fixedOverlays[fixedOverlays.length - 1];
+							}
+						}
+						const scopeFound = Boolean(scope);
+						const searchRoot = scope || document.body;
+						if (scope) scope.setAttribute('data-dp-work-dialog', '1');
+
+						// Tag modal search input if present
+						let hasSearchInput = false;
+						const inputs = Array.from(searchRoot.querySelectorAll('input')).filter(inp => {
+							if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
+							const tp = (inp.type || 'text').toLowerCase();
+							return tp === 'text' || tp === 'search' || tp === '';
+						});
+						if (inputs.length > 0) {
+							const preferred = inputs.find(inp => {
+								const ph = (inp.placeholder || '').trim();
+								return ph.includes('搜索') || ph.includes('作品') || ph.includes('标题') || ph.includes('关键词');
+							}) || inputs[0];
+							preferred.setAttribute('data-dp-work-search', '1');
+							hasSearchInput = true;
+						}
+
+						// Build resilient title prefixes (strip hashtags/newlines, handle long captions & ellipsis truncation)
+						const firstLine = norm(String(videoTitle || '').split(/\n/)[0].split('#')[0]);
+						const fullClean = norm(videoTitle);
+						const plain = firstLine.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+						const prefixes = [];
+						for (const cand of [
+							firstLine.slice(0, 14),
+							firstLine.slice(0, 10),
+							firstLine.slice(0, 6),
+							firstLine.slice(0, 4),
+							fullClean.slice(0, 10),
+							plain.slice(0, 8),
+							plain.slice(0, 5)
+						]) {
+							if (cand && cand.length >= 3 && !prefixes.includes(cand)) {
+								prefixes.push(cand);
+							}
+						}
+
+						const els = Array.from(searchRoot.querySelectorAll('*'));
+						let bestMatch = null;
+						for (const prefix of prefixes) {
+							const matches = els.filter(el => {
+								if (!isVisible(el)) return false;
+								const t = norm(el.innerText);
+								if (t.length < prefix.length || t.length > 1800) return false;
+								if (t.includes(prefix)) return true;
+								if (prefix.length >= 5) {
+									const tp = t.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+									return tp.includes(prefix);
+								}
+								return false;
+							});
+							if (matches.length > 0) {
+								matches.sort((a, b) => norm(a.innerText).length - norm(b.innerText).length);
+								bestMatch = { el: matches[0], prefix };
+								break;
+							}
+						}
+
+						if (bestMatch) {
+							// Walk up 0..5 levels to find the clickable video item card (preferably containing a cover img or radio/checkbox)
+							let clickTarget = bestMatch.el;
+							let cur = bestMatch.el;
+							for (let d = 0; d < 6 && cur && cur !== searchRoot; d++) {
+								const r = cur.getBoundingClientRect();
+								if (cur.querySelector('input[type="radio"], input[type="checkbox"]') || (cur.querySelector('img') && r.height >= 44 && r.height <= 260)) {
+									clickTarget = cur;
+									break;
+								}
+								cur = cur.parentElement;
+							}
+							const radio = clickTarget.querySelector('input[type="radio"], input[type="checkbox"]');
+							const pickBtn = Array.from(clickTarget.querySelectorAll('button, [role="button"], span')).find(b => {
+								const bt = (b.innerText || '').trim();
+								return (bt === '选择' || bt === '查看评论') && isVisible(b);
+							});
+							const finalTarget = pickBtn || radio || clickTarget;
+							finalTarget.setAttribute('data-dp-work-item', '1');
+							try { finalTarget.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+							return JSON.stringify({
+								found: true,
+								scopeFound,
+								hasSearchInput,
+								matchedPrefix: bestMatch.prefix,
+								targetTag: (finalTarget.tagName || '').toLowerCase()
+							});
+						}
+
+						return JSON.stringify({
+							found: false,
+							scopeFound,
+							hasSearchInput,
+							imgCount: searchRoot.querySelectorAll('img').length,
+							inputPlaceholders: inputs.map(i => (i.placeholder || '').slice(0, 30)).slice(0, 4)
+						});
+					}`
+
+					var workHit map[string]any
+					tryFindWork := func() bool {
+						workHit = map[string]any{}
+						if res, err := page.Timeout(6*time.Second).Eval(findWorkInModalJS, payload.VideoTitle); err == nil {
+							_ = json.Unmarshal([]byte(res.Value.Str()), &workHit)
+						}
+						return workHit["found"] == true
+					}
+
+					workFound := tryFindWork()
+
+					// If not immediately visible in modal and modal has a search box, search by clean 8-char title prefix
+					if !workFound && workHit["hasSearchInput"] == true {
+						searchQuery := strings.TrimSpace(strings.Split(strings.Split(payload.VideoTitle, "\n")[0], "#")[0])
+						qRunes := []rune(searchQuery)
+						if len(qRunes) > 8 {
+							searchQuery = string(qRunes[:8])
+						}
+						if searchQuery != "" {
+							if sEl, sErr := page.Timeout(4*time.Second).Element(`[data-dp-work-search="1"]`); sErr == nil {
+								_ = sEl.Click(proto.InputMouseButtonLeft, 1)
+								time.Sleep(150 * time.Millisecond)
+								_ = sEl.Input(searchQuery)
+								// Trigger Enter keydown/keyup so search-on-enter modals also fire
+								_, _ = page.Timeout(3*time.Second).Eval(`() => {
+									const el = document.querySelector('[data-dp-work-search="1"]');
+									if (!el) return false;
+									el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+									el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+									return true;
+								}`)
+								appendAction("modal_search:" + searchQuery)
+								time.Sleep(1800 * time.Millisecond)
+								workFound = tryFindWork()
+							}
+						}
+					}
+
+					// If still not visible in modal, scroll scrollable containers inside the modal up to 8 steps
+					if !workFound {
+						for sStep := 0; sStep < 8 && !workFound; sStep++ {
+							_, _ = page.Timeout(4*time.Second).Eval(`() => {
+								const root = document.querySelector('[data-dp-work-dialog="1"]') || document.body;
+								let scrolled = false;
+								const list = [root, ...Array.from(root.querySelectorAll('div, ul'))];
+								for (const el of list) {
+									if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight >= 120) {
+										el.scrollTop += 460;
+										scrolled = true;
+									}
+								}
+								return scrolled;
+							}`)
+							time.Sleep(650 * time.Millisecond)
+							workFound = tryFindWork()
+							if workFound {
+								appendAction(fmt.Sprintf("modal_scroll_%d:hit", sStep))
+							}
+						}
+					}
+
+					diag["workPicker"] = workHit
+					if workFound {
+						if itemEl, iErr := page.Timeout(5*time.Second).Element(`[data-dp-work-item="1"]`); iErr == nil {
+							_ = itemEl.ScrollIntoView()
+							_ = itemEl.Click(proto.InputMouseButtonLeft, 1)
+							appendAction(fmt.Sprintf("pick_work:%v", workHit["matchedPrefix"]))
+							time.Sleep(900 * time.Millisecond)
+
+							// Click visible "确定"/"确认" inside modal if present
+							confirmRes, _ := page.Timeout(4*time.Second).Eval(`() => {
+								document.querySelectorAll('[data-dp-work-confirm]').forEach(el => el.removeAttribute('data-dp-work-confirm'));
+								const isVisible = (el) => {
+									if (!el) return false;
+									const r = el.getBoundingClientRect();
+									if (r.width <= 0 || r.height <= 0) return false;
+									const st = window.getComputedStyle(el);
+									return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+								};
+								const root = document.querySelector('[data-dp-work-dialog="1"]') || document.body;
+								const btn = Array.from(root.querySelectorAll('button, [role="button"]')).find(b => {
+									const t = (b.innerText || '').trim();
+									return (t === '确定' || t === '确认' || t === '完成') && isVisible(b) && !b.disabled;
+								});
+								if (!btn) return false;
+								btn.setAttribute('data-dp-work-confirm', '1');
+								return true;
+							}`)
+							if confirmRes != nil && confirmRes.Value.Bool() {
+								if cEl, cErr := page.Timeout(4*time.Second).Element(`[data-dp-work-confirm="1"]`); cErr == nil {
+									_ = cEl.Click(proto.InputMouseButtonLeft, 1)
+									appendAction("confirm_work")
+								}
+							}
+							time.Sleep(2800 * time.Millisecond)
+						}
+					} else {
+						appendAction("pick_work:miss")
+						// Close open modal via Cancel/Close so it doesn't block subsequent DOM checks
+						_, _ = page.Timeout(3*time.Second).Eval(`() => {
+							const root = document.querySelector('[data-dp-work-dialog="1"]');
+							if (!root) return false;
+							const closeBtn = Array.from(root.querySelectorAll('button, [aria-label="close"], [class*="close"]')).find(b => {
+								const t = (b.innerText || '').trim();
+								return t === '取消' || t === '关闭' || t === '×' || b.getAttribute('aria-label') === 'close';
+							});
+							if (closeBtn) { try { closeBtn.click(); } catch (_) {} }
+							return true;
+						}`)
+						time.Sleep(500 * time.Millisecond)
+					}
+				}
+			}
+		} else {
+			appendAction("open_picker:not_found")
+		}
+
 		locRes, found = tryLocate()
 		if found {
 			appendAction("locate_after_switch:hit")
+		} else {
+			appendAction(fmt.Sprintf("locate_after_switch:miss(replyBtns=%d)", locRes.ReplyBtnCount))
 		}
 	}
 
-	// Strategy C: Scroll down and expand nested replies if still not found
+	// Strategy C1: If still not found (e.g., high-volume video with many comments), try Douyin's built-in comment keyword search box
+	if !found {
+		commentKeyword := strings.TrimSpace(strings.ReplaceAll(payload.CommentContent, "\n", " "))
+		kwRunes := []rune(commentKeyword)
+		if len(kwRunes) > 10 {
+			commentKeyword = string(kwRunes[:10])
+		}
+		if len([]rune(commentKeyword)) >= 2 {
+			kwTagRes, _ := page.Timeout(4*time.Second).Eval(`() => {
+				document.querySelectorAll('[data-dp-comment-search]').forEach(el => el.removeAttribute('data-dp-comment-search'));
+				const isVisible = (el) => {
+					if (!el) return false;
+					const r = el.getBoundingClientRect();
+					if (r.width < 60 || r.height < 18) return false;
+					const st = window.getComputedStyle(el);
+					return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+				};
+				const inputs = Array.from(document.querySelectorAll('input')).filter(inp => {
+					if (!isVisible(inp) || inp.disabled || inp.readOnly) return false;
+					if (inp.closest('[role="dialog"], .semi-modal-content')) return false;
+					const ph = (inp.placeholder || '').trim();
+					return ph.includes('评论') || ph.includes('关键词') || ph.includes('搜索');
+				});
+				if (inputs.length === 0) return '';
+				inputs[0].setAttribute('data-dp-comment-search', '1');
+				return (inputs[0].placeholder || 'found').slice(0, 30);
+			}`)
+			if kwTagRes != nil && strings.TrimSpace(kwTagRes.Value.Str()) != "" {
+				if kwEl, kwErr := page.Timeout(4*time.Second).Element(`[data-dp-comment-search="1"]`); kwErr == nil {
+					_ = kwEl.Click(proto.InputMouseButtonLeft, 1)
+					time.Sleep(150 * time.Millisecond)
+					_ = kwEl.Input(commentKeyword)
+					_, _ = page.Timeout(3*time.Second).Eval(`() => {
+						const el = document.querySelector('[data-dp-comment-search="1"]');
+						if (!el) return false;
+						el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+						el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+						return true;
+					}`)
+					appendAction("comment_keyword_search:" + kwTagRes.Value.Str())
+					time.Sleep(2200 * time.Millisecond)
+					locRes, found = tryLocate()
+					if found {
+						appendAction("locate_after_keyword:hit")
+					}
+				}
+			}
+		}
+	}
+
+	// Strategy C2: Scroll down and expand nested replies if still not found
 	if !found {
 		for stepIdx := 0; stepIdx < 4 && !found; stepIdx++ {
 			_, _ = page.Timeout(5*time.Second).Eval(`(stepIdx) => {
@@ -2706,6 +3012,7 @@ func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayloa
 
 	if !found {
 		diag["step"] = "comment_not_found"
+		diag["finalReplyBtnCount"] = locRes.ReplyBtnCount
 		return diag, errors.New("未在抖音创作者评论页找到该评论（可能已被删除、属于较早历史作品，或尚未同步最新评论列表）")
 	}
 	diag["matchedRow"] = map[string]any{

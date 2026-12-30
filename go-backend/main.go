@@ -1132,7 +1132,7 @@ func main() {
 				mu.RUnlock()
 
 				if connMode != "demo" {
-					replyCtx, cancel := context.WithTimeout(c.Request.Context(), 65*time.Second)
+					replyCtx, cancel := context.WithTimeout(c.Request.Context(), 80*time.Second)
 					defer cancel()
 					replyDiag, replyErr := rodEngine.ReplyComment(replyCtx, douyin.ReplyCommentPayload{
 						CommentID:      id,
