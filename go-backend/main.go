@@ -547,7 +547,7 @@ func main() {
 		})
 
 		api.POST("/account/sync", func(c *gin.Context) {
-			ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
 			defer cancel()
 			synced, err := rodEngine.SyncWithSavedSession(ctx, nil)
 			if err != nil {

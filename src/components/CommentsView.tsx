@@ -263,7 +263,9 @@ export function CommentsView({
                         <span className="font-medium text-white truncate">
                           {c.authorName}
                         </span>
-                        <span className="text-[#64748B]">· {c.authorLocation}</span>
+                        {c.authorLocation && (
+                          <span className="text-[#64748B]">· {c.authorLocation}</span>
+                        )}
                         <span className="text-[#475569]">·</span>
                         <span className={`font-medium ${sMeta.colorClass}`}>
                           {sMeta.label}
