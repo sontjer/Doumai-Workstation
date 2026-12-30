@@ -596,7 +596,7 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 	}
 	capMu.Unlock()
 
-	// Step 3: Navigate to Comments page and pull comments via passive fetch/XHR tap + CDP + UI trigger + per-video API + DOM fallback
+	// Step 3: Navigate to Comments page and capture Douyin's real comment APIs + notice comments + multi-video select
 	if onProgress != nil {
 		onProgress("syncing", "正在同步视频评论数据...")
 	}
@@ -605,124 +605,18 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 	_ = page.WaitLoad()
 	time.Sleep(4500 * time.Millisecond)
 
-	// Build prioritized list of top videos (those with commentsCount > 0 first)
-	type videoRef struct {
-		ID            string `json:"id"`
-		RawItemID     string `json:"rawItemId"`
-		Title         string `json:"title"`
-		CommentsCount int64  `json:"commentsCount"`
-	}
-	videoRefs := make([]videoRef, 0, 8)
-	for _, v := range result.Videos {
-		cc := getInt64(v, "commentsCount")
-		if cc > 0 {
-			videoRefs = append(videoRefs, videoRef{
-				ID:            getString(v, "id"),
-				RawItemID:     getString(v, "rawItemId"),
-				Title:         getString(v, "title"),
-				CommentsCount: cc,
-			})
-		}
-		if len(videoRefs) >= 8 {
-			break
-		}
-	}
-	if len(videoRefs) == 0 {
-		for _, v := range result.Videos {
-			videoRefs = append(videoRefs, videoRef{
-				ID:            getString(v, "id"),
-				RawItemID:     getString(v, "rawItemId"),
-				Title:         getString(v, "title"),
-				CommentsCount: getInt64(v, "commentsCount"),
-			})
-			if len(videoRefs) >= 5 {
-				break
-			}
-		}
-	}
-	refsJSON, _ := json.Marshal(videoRefs)
-
-	// Step 3a: Ensure we are on the comment management view and trigger video selection if Douyin requires picking a work
-	triggerCommentUIJS := `async (refsStr) => {
-		const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-		const refs = JSON.parse(refsStr || '[]');
-		const actions = [];
-
-		// If redirected away from comment page, try clicking sidebar "互动管理" -> "评论管理"
-		if (!location.href.includes('comment')) {
-			const navItems = Array.from(document.querySelectorAll('a, li, div, span'));
-			const interact = navItems.find(el => (el.innerText || '').trim() === '互动管理');
-			if (interact) { try { interact.click(); actions.push('click:互动管理'); } catch (_) {} await sleep(800); }
-			const cmtNav = Array.from(document.querySelectorAll('a, li, div, span')).find(el => (el.innerText || '').trim() === '评论管理');
-			if (cmtNav) { try { cmtNav.click(); actions.push('click:评论管理'); } catch (_) {} await sleep(2500); }
-		}
-
-		// Click "选择作品" / "选择视频" / "切换作品" / "去选择" if present
-		const btns = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
-		for (const el of btns) {
-			if (el.children.length > 2) continue;
-			const txt = (el.innerText || '').trim();
-			if (txt === '选择作品' || txt === '切换作品' || txt === '选择视频' || txt === '去选择' || txt === '请选择作品') {
-				try { el.click(); actions.push('click:' + txt); } catch (_) {}
-				await sleep(1500);
-				break;
-			}
-		}
-
-		// Try clicking a video item matching one of our synced video titles (especially ones with comments)
-		let clickedVideo = false;
-		for (const ref of refs.slice(0, 4)) {
-			const prefix = (ref.title || '').trim().slice(0, 10);
-			if (prefix.length < 3) continue;
-			const allEls = Array.from(document.querySelectorAll('div, li, span, p, td'));
-			const match = allEls.find(el => {
-				if (el.children.length > 4) return false;
-				const t = (el.innerText || '').trim();
-				return t.length >= prefix.length && t.length <= 160 && t.includes(prefix);
-			});
-			if (match) {
-				try { match.click(); actions.push('clickVideoTitle:' + prefix); clickedVideo = true; } catch (_) {}
-				await sleep(2200);
-				break;
-			}
-		}
-
-		// Fallback: click first selectable item inside any modal/popover/semi-select/video list
-		if (!clickedVideo) {
-			const candidates = Array.from(document.querySelectorAll(
-				'[class*="semi-modal"] [class*="item"], [class*="semi-popover"] [class*="item"], [class*="modal"] [class*="item"], [class*="popover"] [class*="item"], [class*="video-list"] [class*="item"], [class*="work-list"] [class*="item"], [class*="semi-table-row"]'
-			));
-			if (candidates.length > 0) {
-				try { candidates[0].click(); actions.push('clickFirstCandidate'); } catch (_) {}
-				await sleep(2200);
-			}
-		}
-
-		// Confirm button in modal if needed ("确定" / "确认")
-		const confirmBtn = Array.from(document.querySelectorAll('button')).find(b => {
-			const t = (b.innerText || '').trim();
-			return t === '确定' || t === '确认';
-		});
-		if (confirmBtn) {
-			try { confirmBtn.click(); actions.push('clickConfirm'); } catch (_) {}
-			await sleep(2000);
-		}
-
-		return JSON.stringify({ url: location.href, title: document.title, actions });
-	}`
-	uiInfoRaw := ""
-	if evalRes, err := page.Timeout(15*time.Second).Eval(triggerCommentUIJS, string(refsJSON)); err == nil {
-		uiInfoRaw = evalRes.Value.Str()
-	}
-	time.Sleep(2 * time.Second)
-
-	// Step 3b: Drain passive in-page fetch/XHR captures from the comment page (ALL JSON responses!)
 	type tappedResp struct {
 		URL    string `json:"url"`
 		Status int    `json:"status"`
 		Body   string `json:"body"`
 	}
 	diagAPIs := []map[string]any{}
+	selectTemplateURL := ""
+	selectQueryKeys := []string{}
+	noticeParsedCount := 0
+	selectFetchCount := 0
+	extraItemIDs := map[string]string{} // titlePrefix or id -> exact item_id from /aweme/v1/creator/item/list/
+
 	summarizeAPI := func(rawURL string, status int, body []byte) map[string]any {
 		cleanPath := rawURL
 		if parsed, err := url.Parse(rawURL); err == nil {
@@ -745,76 +639,178 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 		}
 	}
 
-	if tapRes, err := page.Timeout(8 * time.Second).Eval(`() => JSON.stringify(window.__dpCaptured || [])`); err == nil {
+	drainTapped := func() []tappedResp {
+		tapRes, err := page.Timeout(8 * time.Second).Eval(`() => {
+			const arr = window.__dpCaptured || [];
+			window.__dpCaptured = [];
+			return JSON.stringify(arr);
+		}`)
+		if err != nil {
+			return nil
+		}
 		var tapped []tappedResp
-		if json.Unmarshal([]byte(tapRes.Value.Str()), &tapped) == nil {
-			for _, item := range tapped {
-				b := []byte(item.Body)
-				diagAPIs = append(diagAPIs, summarizeAPI(item.URL, item.Status, b))
-				parseCommentsJSONBytes(b, result, "", "")
-			}
+		if json.Unmarshal([]byte(tapRes.Value.Str()), &tapped) != nil {
+			return nil
 		}
+		return tapped
 	}
 
-	// Also parse any CDP-captured comment responses
-	capMu.Lock()
-	commentURLCount := 0
-	for _, item := range capturedList {
-		if strings.Contains(strings.ToLower(item.URL), "comment") {
-			commentURLCount++
-			log.Printf("[douyin] captured comment API (%d bytes): %s", len(item.Body), item.URL)
-			parseCommentsJSONBytes(item.Body, result, "", "")
-		}
-	}
-	capMu.Unlock()
+	processTapped := func(tapped []tappedResp) {
+		for _, item := range tapped {
+			b := []byte(item.Body)
+			ul := strings.ToLower(item.URL)
+			diagAPIs = append(diagAPIs, summarizeAPI(item.URL, item.Status, b))
 
-	// Step 3c: If still empty, call creator comment APIs in-page for top videos (trying both aweme_id and rawItemId)
-	if len(result.Comments) == 0 && len(videoRefs) > 0 {
-		commentFetchJS := `async (refsStr) => {
-			const refs = JSON.parse(refsStr);
-			const out = [];
-			const globalEndpoints = [
-				'/aweme/v1/creator/comment/list/?count=20&cursor=0&sort=0',
-				'/web/api/media/comment/list/?count=20&cursor=0&sort=0',
-				'/janus/douyin/creator/pc/comment/list?count=20&cursor=0&sort=0'
-			];
-			for (const ep of globalEndpoints) {
-				try {
-					const r = await fetch(ep, { credentials: 'include' });
-					const txt = await r.text();
-					if (r.ok && txt && txt.startsWith('{')) {
-						out.push({ videoId: '', videoTitle: '', ep, status: r.status, body: txt });
+			// Capture the real comment select endpoint URL template & query parameter names
+			if strings.Contains(ul, "/comment/list/select") && selectTemplateURL == "" {
+				selectTemplateURL = item.URL
+				if parsed, err := url.Parse(item.URL); err == nil {
+					for k := range parsed.Query() {
+						selectQueryKeys = append(selectQueryKeys, k)
 					}
-				} catch (_) {}
+				}
 			}
+
+			// Extract comment-page item_info_list (contains exact item_id used by comment/list/select)
+			if strings.Contains(ul, "/creator/item/list") {
+				extractCreatorItemIDs(b, extraItemIDs, result)
+			}
+
+			// Parse recent comment notifications from /aweme/v1/notice/ (16KB+ cross-video recent comments)
+			if strings.Contains(ul, "/aweme/v1/notice/") {
+				before := len(result.Comments)
+				parseNoticeCommentsJSONBytes(b, result)
+				noticeParsedCount += len(result.Comments) - before
+			}
+
+			// Parse standard comment list responses
+			parseCommentsJSONBytes(b, result, "", "")
+		}
+	}
+
+	// Step 3a: Drain initial page load captures (/aweme/v1/notice/, /creator/item/list/, first /comment/list/select/)
+	processTapped(drainTapped())
+
+	// Build prioritized list of top videos (those with commentsCount > 0 first)
+	type videoRef struct {
+		ID            string `json:"id"`
+		RawItemID     string `json:"rawItemId"`
+		Title         string `json:"title"`
+		CommentsCount int64  `json:"commentsCount"`
+	}
+	videoRefs := make([]videoRef, 0, 12)
+	videosWithComments := 0
+	for _, v := range result.Videos {
+		cc := getInt64(v, "commentsCount")
+		vid := getString(v, "id")
+		rawID := getString(v, "rawItemId")
+		title := getString(v, "title")
+		if mapped, ok := extraItemIDs[vid]; ok && mapped != "" {
+			rawID = mapped
+		} else if len([]rune(title)) >= 6 {
+			key := string([]rune(title)[:6])
+			if mapped, ok := extraItemIDs[key]; ok && mapped != "" {
+				rawID = mapped
+			}
+		}
+		if cc > 0 {
+			videosWithComments++
+			if len(videoRefs) < 12 {
+				videoRefs = append(videoRefs, videoRef{
+					ID:            vid,
+					RawItemID:     rawID,
+					Title:         title,
+					CommentsCount: cc,
+				})
+			}
+		}
+	}
+	if len(videoRefs) < 6 {
+		seenRef := map[string]bool{}
+		for _, r := range videoRefs {
+			seenRef[r.ID] = true
+		}
+		for _, v := range result.Videos {
+			vid := getString(v, "id")
+			if seenRef[vid] {
+				continue
+			}
+			rawID := getString(v, "rawItemId")
+			title := getString(v, "title")
+			if mapped, ok := extraItemIDs[vid]; ok && mapped != "" {
+				rawID = mapped
+			} else if len([]rune(title)) >= 6 {
+				key := string([]rune(title)[:6])
+				if mapped, ok := extraItemIDs[key]; ok && mapped != "" {
+					rawID = mapped
+				}
+			}
+			videoRefs = append(videoRefs, videoRef{
+				ID:            vid,
+				RawItemID:     rawID,
+				Title:         title,
+				CommentsCount: getInt64(v, "commentsCount"),
+			})
+			seenRef[vid] = true
+			if len(videoRefs) >= 10 {
+				break
+			}
+		}
+	}
+	refsJSON, _ := json.Marshal(videoRefs)
+
+	// Step 3b: Query Douyin's REAL /web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/ across top videos
+	if len(videoRefs) > 0 {
+		commentFetchJS := `async (refsStr, templateUrl) => {
+			const refs = JSON.parse(refsStr || '[]');
+			const out = [];
+			const buildUrls = (rawId) => {
+				const urls = [];
+				if (templateUrl) {
+					try {
+						const u = new URL(templateUrl, location.origin);
+						// Preserve Douyin's exact query parameters, swapping only item_id / aweme_id and resetting cursor
+						const hasItemId = u.searchParams.has('item_id');
+						const hasAwemeId = u.searchParams.has('aweme_id');
+						if (hasItemId) u.searchParams.set('item_id', rawId);
+						if (hasAwemeId) u.searchParams.set('aweme_id', rawId);
+						if (!hasItemId && !hasAwemeId) u.searchParams.set('item_id', rawId);
+						u.searchParams.set('cursor', '0');
+						u.searchParams.set('count', '20');
+						urls.push(u.pathname + u.search);
+					} catch (_) {}
+				}
+				const enc = encodeURIComponent(rawId);
+				urls.push('/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?item_id=' + enc + '&cursor=0&count=20&sort_type=0');
+				urls.push('/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/?aweme_id=' + enc + '&cursor=0&count=20&sort_type=0');
+				return Array.from(new Set(urls));
+			};
+
 			for (const ref of refs) {
 				const ids = [ref.rawItemId, ref.id].filter((x, i, a) => x && a.indexOf(x) === i);
-				let got = false;
+				let gotComments = false;
 				for (const rawId of ids) {
-					const id = encodeURIComponent(rawId);
-					const eps = [
-						'/aweme/v1/creator/comment/list/?item_id=' + id + '&count=20&cursor=0&sort=0',
-						'/aweme/v1/creator/comment/list/?aweme_id=' + id + '&count=20&cursor=0&sort=0',
-						'/web/api/media/comment/list/?item_id=' + id + '&count=20&cursor=0',
-						'/janus/douyin/creator/pc/comment/list?item_id=' + id + '&count=20&cursor=0'
-					];
+					const eps = buildUrls(rawId);
 					for (const ep of eps) {
 						try {
 							const r = await fetch(ep, { credentials: 'include' });
 							const txt = await r.text();
-							if (r.ok && txt && txt.startsWith('{') && (txt.includes('comment') || txt.includes('text'))) {
+							if (r.ok && txt && txt.startsWith('{')) {
 								out.push({ videoId: ref.id, videoTitle: ref.title, ep, status: r.status, body: txt });
-								if (txt.length > 200) { got = true; break; }
+								if (txt.includes('"cid"') || txt.includes('"comment_id"') || txt.includes('"text"')) {
+									gotComments = true;
+									break;
+								}
 							}
 						} catch (_) {}
 					}
-					if (got) break;
+					if (gotComments) break;
 				}
 			}
 			return JSON.stringify(out);
 		}`
 
-		if evalRes, err := page.Timeout(18*time.Second).Eval(commentFetchJS, string(refsJSON)); err == nil {
+		if evalRes, err := page.Timeout(22*time.Second).Eval(commentFetchJS, string(refsJSON), selectTemplateURL); err == nil {
 			var fetched []struct {
 				VideoID    string `json:"videoId"`
 				VideoTitle string `json:"videoTitle"`
@@ -825,12 +821,122 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 			if json.Unmarshal([]byte(evalRes.Value.Str()), &fetched) == nil {
 				for _, item := range fetched {
 					b := []byte(item.Body)
-					diagAPIs = append(diagAPIs, summarizeAPI("fetch:"+item.EP, item.Status, b))
+					before := len(result.Comments)
 					parseCommentsJSONBytes(b, result, item.VideoID, item.VideoTitle)
+					added := len(result.Comments) - before
+					selectFetchCount += added
+					if added > 0 || len(diagAPIs) < 70 {
+						diagAPIs = append(diagAPIs, summarizeAPI("select:"+item.EP, item.Status, b))
+					}
 				}
 			}
 		}
 	}
+
+	// Step 3c: If direct fetch got 0 comments (e.g. Douyin requires per-item UI signature), use UI "选择作品" picker to select videos with comments
+	uiInfoRaw := ""
+	if len(result.Comments) == 0 || selectFetchCount == 0 {
+		triggerCommentUIJS := `async (refsStr) => {
+			const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+			const refs = JSON.parse(refsStr || '[]');
+			const actions = [];
+
+			const clickSelectWorkBtn = async () => {
+				const btns = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
+				for (const el of btns) {
+					if (el.children.length > 2) continue;
+					const txt = (el.innerText || '').trim();
+					if (txt === '选择作品' || txt === '切换作品' || txt === '选择视频' || txt === '去选择') {
+						try { el.click(); actions.push('click:' + txt); } catch (_) {}
+						await sleep(1800);
+						return true;
+					}
+				}
+				return false;
+			};
+
+			// Pick up to 3 videos with comments inside the "选择作品" dialog so Douyin's own signed JS loads their comments
+			const targetRefs = refs.filter(r => r.commentsCount > 0).slice(0, 3);
+			const listToTry = targetRefs.length > 0 ? targetRefs : refs.slice(0, 2);
+
+			for (const ref of listToTry) {
+				const opened = await clickSelectWorkBtn();
+				if (!opened) break;
+
+				const prefix = (ref.title || '').trim().slice(0, 10);
+				let clicked = false;
+				if (prefix.length >= 3) {
+					// Search deepest elements inside modal/drawer/dialog first, then whole document
+					const roots = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="drawer"], [class*="popover"]'));
+					const searchScope = roots.length > 0 ? roots[roots.length - 1] : document.body;
+					const els = Array.from(searchScope.querySelectorAll('*'));
+					// Find deepest matching node containing video title prefix
+					const matches = els.filter(el => {
+						const t = (el.innerText || '').trim();
+						return t.length >= prefix.length && t.length <= 220 && t.includes(prefix);
+					});
+					matches.sort((a, b) => a.innerText.length - b.innerText.length);
+					if (matches.length > 0) {
+						try {
+							matches[0].click();
+							if (matches[0].parentElement) matches[0].parentElement.click();
+							actions.push('pickTitle:' + prefix);
+							clicked = true;
+						} catch (_) {}
+					}
+				}
+
+				if (!clicked) {
+					// Fallback: click the 2nd visible video card inside dialog (since 1st is already selected by default)
+					const roots = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="drawer"]'));
+					const scope = roots.length > 0 ? roots[roots.length - 1] : document.body;
+					const imgs = Array.from(scope.querySelectorAll('img')).filter(img => (img.width || img.naturalWidth || 0) >= 40);
+					const pickImg = imgs.length > 1 ? imgs[1] : imgs[0];
+					if (pickImg) {
+						try {
+							pickImg.click();
+							if (pickImg.parentElement) pickImg.parentElement.click();
+							actions.push('pickModalImg');
+							clicked = true;
+						} catch (_) {}
+					}
+				}
+
+				await sleep(1200);
+				const confirmBtn = Array.from(document.querySelectorAll('button')).find(b => {
+					const t = (b.innerText || '').trim();
+					return t === '确定' || t === '确认';
+				});
+				if (confirmBtn) {
+					try { confirmBtn.click(); actions.push('clickConfirm'); } catch (_) {}
+				}
+				await sleep(2500);
+			}
+
+			return JSON.stringify({ url: location.href, title: document.title, actions });
+		}`
+		if evalRes, err := page.Timeout(25*time.Second).Eval(triggerCommentUIJS, string(refsJSON)); err == nil {
+			uiInfoRaw = evalRes.Value.Str()
+		}
+		time.Sleep(1500 * time.Millisecond)
+		// Drain all comments triggered by UI selection
+		processTapped(drainTapped())
+	}
+
+	// Also parse any CDP-captured comment responses
+	capMu.Lock()
+	commentURLCount := 0
+	for _, item := range capturedList {
+		ul := strings.ToLower(item.URL)
+		if strings.Contains(ul, "comment") {
+			commentURLCount++
+			log.Printf("[douyin] captured comment API (%d bytes): %s", len(item.Body), item.URL)
+			parseCommentsJSONBytes(item.Body, result, "", "")
+		} else if strings.Contains(ul, "/aweme/v1/notice/") {
+			parseNoticeCommentsJSONBytes(item.Body, result)
+		}
+	}
+	capMu.Unlock()
 
 	// Step 3d: Structural DOM fallback on /creator-micro/interactive/comment (anchors on "回复" buttons, immune to hashed CSS classes)
 	domPreview := ""
@@ -948,15 +1054,19 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 	result.Diagnostic = map[string]any{
 		"syncedAt":            time.Now().UTC().Format(time.RFC3339),
 		"videosCount":         len(result.Videos),
+		"videosWithComments":  videosWithComments,
 		"commentsCount":       len(result.Comments),
+		"noticeParsedCount":   noticeParsedCount,
+		"selectFetchCount":    selectFetchCount,
+		"selectQueryKeys":     selectQueryKeys,
 		"cdpCommentAPICount":  commentURLCount,
 		"commentPageUI":       uiInfoRaw,
 		"capturedCommentAPIs": diagAPIs,
 		"commentDomPreview":   domPreview,
 	}
 
-	log.Printf("[douyin] sync finished: nickname=%s douyinId=%s followers=%d videos=%d comments=%d (cdpCommentAPIs=%d tappedAPIs=%d)",
-		result.Nickname, result.DouyinID, result.Followers, len(result.Videos), len(result.Comments), commentURLCount, len(diagAPIs))
+	log.Printf("[douyin] sync finished: nickname=%s douyinId=%s followers=%d videos=%d (withComments=%d) comments=%d (notice=%d select=%d)",
+		result.Nickname, result.DouyinID, result.Followers, len(result.Videos), videosWithComments, len(result.Comments), noticeParsedCount, selectFetchCount)
 
 	return result, nil
 }
@@ -1104,7 +1214,7 @@ func parseVideosJSONBytes(raw []byte, out *SyncedCreatorResult) {
 		return
 	}
 	var rawList []any
-	for _, key := range []string{"aweme_list", "item_list", "items", "list", "work_list"} {
+	for _, key := range []string{"aweme_list", "item_list", "item_info_list", "items", "list", "work_list"} {
 		if arr, ok := obj[key].([]any); ok && len(arr) > 0 {
 			rawList = arr
 			break
@@ -1112,7 +1222,7 @@ func parseVideosJSONBytes(raw []byte, out *SyncedCreatorResult) {
 	}
 	if len(rawList) == 0 {
 		if dataObj, ok := obj["data"].(map[string]any); ok {
-			for _, key := range []string{"aweme_list", "item_list", "items", "list", "work_list"} {
+			for _, key := range []string{"aweme_list", "item_list", "item_info_list", "items", "list", "work_list"} {
 				if arr, ok := dataObj[key].([]any); ok && len(arr) > 0 {
 					rawList = arr
 					break
@@ -1147,6 +1257,9 @@ func parseVideosJSONBytes(raw []byte, out *SyncedCreatorResult) {
 		}
 
 		stats, _ := m["statistics"].(map[string]any)
+		if stats == nil {
+			stats, _ = m["metrics"].(map[string]any)
+		}
 		if stats == nil {
 			stats = m
 		}
@@ -1195,6 +1308,178 @@ func parseVideosJSONBytes(raw []byte, out *SyncedCreatorResult) {
 			"completionRate":  0.0,
 			"avgWatchSec":     0.0,
 			"category":        "抖音同步",
+		})
+	}
+}
+
+func extractCreatorItemIDs(raw []byte, mapping map[string]string, out *SyncedCreatorResult) {
+	obj, err := decodeJSONMap(raw)
+	if err != nil {
+		return
+	}
+	arr, ok := obj["item_info_list"].([]any)
+	if !ok || len(arr) == 0 {
+		if dataObj, ok2 := obj["data"].(map[string]any); ok2 {
+			arr, _ = dataObj["item_info_list"].([]any)
+		}
+	}
+	if len(arr) == 0 {
+		return
+	}
+	for _, entry := range arr {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemID := getString(m, "item_id", "sec_item_id")
+		awemeID := getString(m, "aweme_id", "item_id_plain", "id")
+		title := getString(m, "title", "desc", "item_title")
+		if itemID != "" {
+			if awemeID != "" {
+				mapping[awemeID] = itemID
+			}
+			runes := []rune(strings.TrimSpace(title))
+			if len(runes) >= 6 {
+				mapping[string(runes[:6])] = itemID
+			}
+		}
+		cc := getInt64(m, "comment_count")
+		if cc == 0 {
+			if stats, ok := m["statistics"].(map[string]any); ok {
+				cc = getInt64(stats, "comment_count")
+			} else if metrics, ok := m["metrics"].(map[string]any); ok {
+				cc = getInt64(metrics, "comment_count")
+			}
+		}
+		if cc > 0 && out != nil {
+			for _, v := range out.Videos {
+				vid := getString(v, "id")
+				vt := getString(v, "title")
+				if (awemeID != "" && vid == awemeID) || (title != "" && vt == title) {
+					if getInt64(v, "commentsCount") == 0 {
+						v["commentsCount"] = cc
+					}
+					if itemID != "" && getString(v, "rawItemId") == "" {
+						v["rawItemId"] = itemID
+					}
+				}
+			}
+		}
+	}
+}
+
+func parseNoticeCommentsJSONBytes(raw []byte, out *SyncedCreatorResult) {
+	obj, err := decodeJSONMap(raw)
+	if err != nil {
+		return
+	}
+	var allNotices []any
+	for _, key := range []string{"notice_list_v2", "notice_list"} {
+		if arr, ok := obj[key].([]any); ok && len(arr) > 0 {
+			allNotices = append(allNotices, arr...)
+		}
+	}
+	if len(allNotices) == 0 {
+		return
+	}
+
+	videoTitleByID := map[string]string{}
+	for _, v := range out.Videos {
+		if vid := getString(v, "id"); vid != "" {
+			videoTitleByID[vid] = getString(v, "title")
+		}
+	}
+
+	seen := map[string]bool{}
+	for _, c := range out.Comments {
+		if id, ok := c["id"].(string); ok {
+			seen[id] = true
+		}
+	}
+
+	for _, entry := range allNotices {
+		n, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		cmtWrap, ok := n["comment"].(map[string]any)
+		if !ok || cmtWrap == nil {
+			continue
+		}
+		cmtObj, _ := cmtWrap["comment"].(map[string]any)
+		if cmtObj == nil {
+			cmtObj = cmtWrap
+		}
+
+		text := getString(cmtObj, "text", "content")
+		if text == "" {
+			text = getString(cmtWrap, "content", "text")
+		}
+		if text == "" {
+			continue
+		}
+		cid := getString(cmtObj, "cid", "comment_id", "id")
+		if cid == "" {
+			cid = getString(n, "nid_str", "nid")
+		}
+		if cid == "" || seen[cid] {
+			continue
+		}
+		seen[cid] = true
+
+		author := "抖音用户"
+		location := getString(cmtObj, "ip_label", "location")
+		if u, ok := cmtObj["user"].(map[string]any); ok {
+			if name := getString(u, "nickname", "screen_name"); name != "" {
+				author = name
+			}
+			if location == "" {
+				location = getString(u, "ip_label", "location")
+			}
+		} else if u, ok := cmtWrap["user"].(map[string]any); ok {
+			if name := getString(u, "nickname", "screen_name"); name != "" {
+				author = name
+			}
+		}
+
+		vid := getString(cmtObj, "aweme_id", "item_id")
+		vTitle := ""
+		if awemeObj, ok := cmtWrap["aweme"].(map[string]any); ok {
+			if vid == "" {
+				vid = getString(awemeObj, "aweme_id", "item_id")
+			}
+			vTitle = getString(awemeObj, "desc", "title")
+		}
+		if vTitle == "" && vid != "" {
+			vTitle = videoTitleByID[vid]
+		}
+		if vTitle == "" {
+			vTitle = "抖音已发布作品"
+		}
+
+		ct := getInt64(cmtObj, "create_time")
+		if ct == 0 {
+			ct = getInt64(n, "create_time")
+		}
+		createdAt := time.Now().Format("2006-01-02 15:04")
+		if ct > 1000000000000 {
+			createdAt = time.UnixMilli(ct).Format("2006-01-02 15:04")
+		} else if ct > 1000000000 {
+			createdAt = time.Unix(ct, 0).Format("2006-01-02 15:04")
+		}
+
+		out.Comments = append(out.Comments, map[string]any{
+			"id":             cid,
+			"videoId":        vid,
+			"videoTitle":     vTitle,
+			"authorName":     author,
+			"authorLocation": location,
+			"content":        text,
+			"likes":          getInt64(cmtObj, "digg_count", "like_count"),
+			"createdAt":      createdAt,
+			"sentiment":      classifyCommentSentiment(text),
+			"replyStatus":    "pending",
+			"draftReply":     "",
 		})
 	}
 }
