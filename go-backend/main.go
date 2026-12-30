@@ -268,6 +268,7 @@ func main() {
 	rodEngine := douyin.NewRodEngine(dataDir, chromiumPath, false)
 
 	var mu sync.RWMutex
+	var lastSyncDiag map[string]any
 	state := defaultStudioState(addr, dataDir)
 	if found, err := store.GetJSON("studio_state", &state); err != nil {
 		log.Printf("warn: load state from sqlite: %v", err)
@@ -421,6 +422,7 @@ func main() {
 
 			mu.Lock()
 			applySyncedCreator(&state, synced, "cookie")
+			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
 			acc := state.Account
 			mu.Unlock()
@@ -484,6 +486,7 @@ func main() {
 
 				mu.Lock()
 				applySyncedCreator(&state, synced, "qr")
+				lastSyncDiag = synced.Diagnostic
 				_ = store.SetJSON("studio_state", state)
 				mu.Unlock()
 
@@ -540,10 +543,24 @@ func main() {
 			}
 			mu.Lock()
 			applySyncedCreator(&state, synced, "qr")
+			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
 			acc := state.Account
 			mu.Unlock()
 			c.JSON(http.StatusOK, gin.H{"account": acc, "status": "confirmed"})
+		})
+
+		api.GET("/account/sync/debug", func(c *gin.Context) {
+			mu.RLock()
+			diag := lastSyncDiag
+			mu.RUnlock()
+			if diag == nil {
+				c.JSON(http.StatusOK, gin.H{
+					"message": "尚未执行同步，请先在首页点击「同步最新数据」后再刷新本页面。",
+				})
+				return
+			}
+			c.JSON(http.StatusOK, diag)
 		})
 
 		api.POST("/account/sync", func(c *gin.Context) {
@@ -562,6 +579,7 @@ func main() {
 				modeStr = "qr"
 			}
 			applySyncedCreator(&state, synced, modeStr)
+			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
 			s := state
 			cfg := aiConfig
