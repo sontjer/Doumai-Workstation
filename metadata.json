@@ -1,0 +1,8 @@
+{
+  "name": "抖脉工作台 DouPulse Studio",
+  "description": "轻量级本地化抖音创作者工作台，集成账号数据洞察、视频评论情绪管理、双比例封面编排、基于视频文件名的 AI 批量文案生成、草稿箱定时队列与配套 Go (Gin + SQLite + Rod) 本地引擎。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
