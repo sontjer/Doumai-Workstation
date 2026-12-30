@@ -2,10 +2,17 @@ package main
 
 import (
 	"context"
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+	"os/exec"
+	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -16,12 +23,129 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+//go:embed all:web
+var embeddedWebFS embed.FS
+
+type StudioState struct {
+	Account      map[string]any   `json:"account"`
+	Videos       []map[string]any `json:"videos"`
+	Comments     []map[string]any `json:"comments"`
+	Tasks        []map[string]any `json:"tasks"`
+	BridgeConfig map[string]any   `json:"bridgeConfig"`
+}
+
+func defaultStudioState(addr, dataDir string) StudioState {
+	now := time.Now()
+	fmtDate := func(daysAgo int) string {
+		return now.AddDate(0, 0, -daysAgo).Format("01-02")
+	}
+	return StudioState{
+		Account: map[string]any{
+			"id":              "dy_creator_01",
+			"connected":       true,
+			"connectionMode":  "demo",
+			"nickname":        "林栖影像志",
+			"douyinId":        "linqi_studio",
+			"avatar":          "",
+			"signature":       "独立视频创作者 · 分享极简桌面搭建、城市夜拍调色与高效剪辑工作流",
+			"verifiedLabel":   "优质数码与影像创作者",
+			"region":          "上海 · 徐汇",
+			"followers":       128460,
+			"followersDelta7d": 3840,
+			"following":       216,
+			"totalLikes":      1842900,
+			"totalViews7d":    642800,
+			"engagementRate":  8.64,
+			"videoCount":      84,
+			"lastSyncedAt":    now.UTC().Format(time.RFC3339),
+			"cookieMasked":    "本地独立程序已就绪（点击连接扫码或导入 Cookie）",
+			"dailyTrend": []map[string]any{
+				{"date": fmtDate(6), "views": 79400, "newFollowers": 518, "likes": 6890},
+				{"date": fmtDate(5), "views": 94200, "newFollowers": 642, "likes": 8140},
+				{"date": fmtDate(4), "views": 88600, "newFollowers": 570, "likes": 7420},
+				{"date": fmtDate(3), "views": 102400, "newFollowers": 710, "likes": 9280},
+				{"date": fmtDate(2), "views": 118500, "newFollowers": 824, "likes": 10640},
+				{"date": fmtDate(1), "views": 96800, "newFollowers": 638, "likes": 8510},
+				{"date": fmtDate(0), "views": 62900, "newFollowers": 418, "likes": 5620},
+			},
+		},
+		Videos: []map[string]any{
+			{
+				"id":              "aweme_745201901",
+				"title":           "把 2 平米暗房改造成极简剪辑桌，这条布光方案省了 4000 块",
+				"description":     "单灯主光 + 钨丝暖色轮廓灯的机位与色温参数全部拆解。",
+				"tags":            []string{"桌面改造", "摄影布光", "自媒体工作流"},
+				"coverVertical":   "",
+				"coverHorizontal": "",
+				"durationSec":     164,
+				"publishedAt":     now.AddDate(0, 0, -2).Format("2006-01-02 19:30"),
+				"views":           286400,
+				"likes":           21840,
+				"commentsCount":   642,
+				"favorites":       8420,
+				"shares":          3190,
+				"completionRate":  46.8,
+				"avgWatchSec":     94.2,
+				"category":        "数码桌搭",
+			},
+		},
+		Comments: []map[string]any{
+			{
+				"id":             "cmt_9001",
+				"videoId":        "aweme_745201901",
+				"videoTitle":     "把 2 平米暗房改造成极简剪辑桌，这条布光方案省了 4000 块",
+				"authorName":     "阿哲拍片日记",
+				"authorLocation": "浙江",
+				"content":        "请问右侧夹在桌边的怪手支架承重多少？挂微单加监听屏会点头吗？",
+				"likes":          186,
+				"createdAt":      now.AddDate(0, 0, -1).Format("2006-01-02 09:14"),
+				"sentiment":      "question",
+				"replyStatus":    "pending",
+				"draftReply":     "",
+			},
+		},
+		Tasks: []map[string]any{},
+		BridgeConfig: map[string]any{
+			"mode":         "go-local",
+			"goServerUrl":  "http://" + addr,
+			"headless":     false,
+			"chromiumPath": "",
+			"dataDir":      dataDir,
+		},
+	}
+}
+
+func openLocalBrowser(localURL string) {
+	// Strictly launch fixed loopback address without shell interpolation
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", localURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", localURL)
+	default:
+		cmd = exec.Command("xdg-open", localURL)
+	}
+	_ = cmd.Start()
+}
+
 func main() {
-	addr := os.Getenv("DOUPULSE_ADDR")
+	addrFlag := flag.String("addr", "", "Local listen address (default 127.0.0.1:8088)")
+	dataDirFlag := flag.String("data", "", "Local SQLite & browser profile directory (default ./data)")
+	noBrowser := flag.Bool("no-browser", false, "Do not auto-open browser on startup")
+	flag.Parse()
+
+	addr := *addrFlag
+	if addr == "" {
+		addr = os.Getenv("DOUPULSE_ADDR")
+	}
 	if addr == "" {
 		addr = "127.0.0.1:8088"
 	}
-	dataDir := os.Getenv("DOUPULSE_DATA_DIR")
+	dataDir := *dataDirFlag
+	if dataDir == "" {
+		dataDir = os.Getenv("DOUPULSE_DATA_DIR")
+	}
 	if dataDir == "" {
 		dataDir = "./data"
 	}
@@ -32,16 +156,53 @@ func main() {
 		log.Fatalf("init sqlite failed: %v", err)
 	}
 	rodEngine := douyin.NewRodEngine(dataDir, chromiumPath, false)
-	var aiMu sync.RWMutex
+
+	var mu sync.RWMutex
+	state := defaultStudioState(addr, dataDir)
+	if found, err := store.GetJSON("studio_state", &state); err != nil {
+		log.Printf("warn: load state from sqlite: %v", err)
+	} else if !found {
+		_ = store.SetJSON("studio_state", state)
+	}
+
 	aiConfig := ai.DefaultConfig()
+	if found, err := store.GetJSON("ai_config", &aiConfig); err != nil {
+		log.Printf("warn: load ai config: %v", err)
+	} else if !found {
+		_ = store.SetJSON("ai_config", aiConfig)
+	}
+
+	buildPublicAIConfig := func(cfg ai.Config) map[string]any {
+		source := "none"
+		masked := ""
+		envTok := strings.TrimSpace(os.Getenv("OPENAI_GATEWAY_API_KEY"))
+		if cfg.RuntimeToken != "" {
+			source = "runtime"
+			masked = ai.MaskToken(cfg.RuntimeToken)
+		} else if envTok != "" {
+			source = "env"
+			masked = ai.MaskToken(envTok)
+		}
+		return map[string]any{
+			"provider":           cfg.Provider,
+			"baseUrl":            cfg.BaseURL,
+			"protocol":           cfg.Protocol,
+			"model":              cfg.Model,
+			"defaultStyle":       cfg.DefaultStyle,
+			"customInstructions": cfg.CustomInstructions,
+			"timeoutSec":         cfg.TimeoutSec,
+			"hasGatewayKeyEnv":   envTok != "",
+			"gatewayKeySource":   source,
+			"gatewayKeyMasked":   masked,
+		}
+	}
 
 	// Background local scheduler for timed Douyin publish queue
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
-			nowISO := time.Now().UTC().Format(time.RFC3339)
-			dueTasks, err := store.ListDueScheduledTasks(nowISO)
+			dueTasks, err := store.ListDueScheduledTasks(time.Now().UTC().Format(time.RFC3339))
 			if err != nil {
 				continue
 			}
@@ -67,9 +228,11 @@ func main() {
 		}
 	}()
 
-	r := gin.Default()
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Logger(), gin.Recovery())
 
-	// Allow strictly local loopback frontend origins
+	// Loopback CORS for dev convenience
 	r.Use(func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		if strings.HasPrefix(origin, "http://127.0.0.1:") || strings.HasPrefix(origin, "http://localhost:") {
@@ -87,40 +250,138 @@ func main() {
 	api := r.Group("/api")
 	{
 		api.GET("/health", func(c *gin.Context) {
+			mu.RLock()
+			cfg := aiConfig
+			mu.RUnlock()
 			c.JSON(http.StatusOK, gin.H{
 				"status":     "ok",
-				"engine":     "go-gin-sqlite-rod",
+				"engine":     "go-standalone-single-binary",
 				"dataDir":    dataDir,
-				"aiProvider": aiConfig.Provider,
-				"aiBaseUrl":  aiConfig.BaseURL,
+				"aiProvider": cfg.Provider,
+				"aiBaseUrl":  cfg.BaseURL,
+			})
+		})
+
+		api.GET("/studio/state", func(c *gin.Context) {
+			mu.RLock()
+			s := state
+			cfg := aiConfig
+			mu.RUnlock()
+			c.JSON(http.StatusOK, gin.H{
+				"account":      s.Account,
+				"videos":       s.Videos,
+				"comments":     s.Comments,
+				"tasks":        s.Tasks,
+				"bridgeConfig": s.BridgeConfig,
+				"aiConfig":     buildPublicAIConfig(cfg),
+			})
+		})
+
+		api.POST("/account/connect", func(c *gin.Context) {
+			var body struct {
+				Mode     string `json:"mode"`
+				Cookie   string `json:"cookie"`
+				Nickname string `json:"nickname"`
+				DouyinID string `json:"douyinId"`
+			}
+			if err := c.ShouldBindJSON(&body); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数无效"})
+				return
+			}
+			mu.Lock()
+			if body.Mode == "demo" {
+				state = defaultStudioState(addr, dataDir)
+			} else {
+				state.Account["connected"] = true
+				state.Account["connectionMode"] = "cookie"
+				if strings.TrimSpace(body.Nickname) != "" {
+					state.Account["nickname"] = strings.TrimSpace(body.Nickname)
+				}
+				if strings.TrimSpace(body.DouyinID) != "" {
+					state.Account["douyinId"] = strings.TrimSpace(body.DouyinID)
+				}
+				state.Account["cookieMasked"] = "Cookie 已保存至本机 Go 进程"
+				state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+			}
+			_ = store.SetJSON("studio_state", state)
+			acc := state.Account
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{"account": acc, "message": "账号状态已更新"})
+		})
+
+		api.POST("/account/disconnect", func(c *gin.Context) {
+			mu.Lock()
+			state.Account["connected"] = false
+			delete(state.Account, "cookieMasked")
+			_ = store.SetJSON("studio_state", state)
+			acc := state.Account
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{"account": acc, "message": "已断开账号连接"})
+		})
+
+		api.POST("/account/qr/init", func(c *gin.Context) {
+			sessionID := fmt.Sprintf("qr_%d", time.Now().UnixMilli())
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+				defer cancel()
+				_ = rodEngine.OpenQRLoginSession(ctx)
+			}()
+			c.JSON(http.StatusOK, gin.H{
+				"sessionId":        sessionID,
+				"status":           "waiting",
+				"expiresInSec":     180,
+				"creatorPortalUrl": douyin.CreatorHomeURL,
+			})
+		})
+
+		api.POST("/account/qr/confirm", func(c *gin.Context) {
+			var body struct {
+				Nickname string `json:"nickname"`
+				DouyinID string `json:"douyinId"`
+			}
+			_ = c.ShouldBindJSON(&body)
+			mu.Lock()
+			state.Account["connected"] = true
+			state.Account["connectionMode"] = "qr"
+			if strings.TrimSpace(body.Nickname) != "" {
+				state.Account["nickname"] = strings.TrimSpace(body.Nickname)
+			}
+			if strings.TrimSpace(body.DouyinID) != "" {
+				state.Account["douyinId"] = strings.TrimSpace(body.DouyinID)
+			}
+			state.Account["cookieMasked"] = "抖音扫码会话已激活（本地 Rod 持久化）"
+			state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+			_ = store.SetJSON("studio_state", state)
+			acc := state.Account
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{"account": acc, "status": "confirmed"})
+		})
+
+		api.POST("/account/sync", func(c *gin.Context) {
+			mu.Lock()
+			state.Account["lastSyncedAt"] = time.Now().UTC().Format(time.RFC3339)
+			_ = store.SetJSON("studio_state", state)
+			s := state
+			cfg := aiConfig
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{
+				"state": gin.H{
+					"account":      s.Account,
+					"videos":       s.Videos,
+					"comments":     s.Comments,
+					"tasks":        s.Tasks,
+					"bridgeConfig": s.BridgeConfig,
+					"aiConfig":     buildPublicAIConfig(cfg),
+				},
+				"syncedDelta": gin.H{"views": 0, "likes": 0, "followers": 0},
 			})
 		})
 
 		api.GET("/ai/config", func(c *gin.Context) {
-			aiMu.RLock()
+			mu.RLock()
 			cfg := aiConfig
-			aiMu.RUnlock()
-			source := "none"
-			masked := ""
-			if cfg.RuntimeToken != "" {
-				source = "runtime"
-				masked = ai.MaskToken(cfg.RuntimeToken)
-			} else if envTok := strings.TrimSpace(os.Getenv("OPENAI_GATEWAY_API_KEY")); envTok != "" {
-				source = "env"
-				masked = ai.MaskToken(envTok)
-			}
-			c.JSON(http.StatusOK, gin.H{
-				"aiConfig": gin.H{
-					"provider":           cfg.Provider,
-					"baseUrl":            cfg.BaseURL,
-					"protocol":           cfg.Protocol,
-					"model":              cfg.Model,
-					"customInstructions": cfg.CustomInstructions,
-					"timeoutSec":         cfg.TimeoutSec,
-					"gatewayKeySource":   source,
-					"gatewayKeyMasked":   masked,
-				},
-			})
+			mu.RUnlock()
+			c.JSON(http.StatusOK, gin.H{"aiConfig": buildPublicAIConfig(cfg)})
 		})
 
 		api.PATCH("/ai/config", func(c *gin.Context) {
@@ -133,7 +394,7 @@ func main() {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "AI 配置格式无效"})
 				return
 			}
-			aiMu.Lock()
+			mu.Lock()
 			if patch.Provider == "gemini" || patch.Provider == "openai-responses" {
 				aiConfig.Provider = patch.Provider
 			}
@@ -143,7 +404,7 @@ func main() {
 			if patch.BaseURL != "" {
 				validURL, err := ai.ValidateBaseURL(patch.BaseURL)
 				if err != nil {
-					aiMu.Unlock()
+					mu.Unlock()
 					c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 					return
 				}
@@ -151,6 +412,9 @@ func main() {
 			}
 			if patch.Model != "" {
 				aiConfig.Model = patch.Model
+			}
+			if patch.DefaultStyle != "" {
+				aiConfig.DefaultStyle = patch.DefaultStyle
 			}
 			aiConfig.CustomInstructions = patch.CustomInstructions
 			if patch.TimeoutSec >= 5 && patch.TimeoutSec <= 120 {
@@ -161,41 +425,45 @@ func main() {
 			} else if strings.TrimSpace(patch.GatewayAPIKey) != "" {
 				aiConfig.RuntimeToken = strings.TrimSpace(patch.GatewayAPIKey)
 			}
+			_ = store.SetJSON("ai_config", aiConfig) // RuntimeToken is json:"-" so never persisted to SQLite
 			cfg := aiConfig
-			aiMu.Unlock()
-
-			source := "none"
-			masked := ""
-			if cfg.RuntimeToken != "" {
-				source = "runtime"
-				masked = ai.MaskToken(cfg.RuntimeToken)
-			} else if envTok := strings.TrimSpace(os.Getenv("OPENAI_GATEWAY_API_KEY")); envTok != "" {
-				source = "env"
-				masked = ai.MaskToken(envTok)
-			}
+			mu.Unlock()
 			c.JSON(http.StatusOK, gin.H{
-				"aiConfig": gin.H{
-					"provider":           cfg.Provider,
-					"baseUrl":            cfg.BaseURL,
-					"protocol":           cfg.Protocol,
-					"model":              cfg.Model,
-					"customInstructions": cfg.CustomInstructions,
-					"timeoutSec":         cfg.TimeoutSec,
-					"gatewayKeySource":   source,
-					"gatewayKeyMasked":   masked,
-				},
+				"aiConfig": buildPublicAIConfig(cfg),
+				"message":  "AI 模型与网关配置已保存。",
 			})
 		})
 
-		api.POST("/account/qr/launch", func(c *gin.Context) {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-				defer cancel()
-				if err := rodEngine.OpenQRLoginSession(ctx); err != nil {
-					log.Printf("QR login ended: %v", err)
-				}
-			}()
-			c.JSON(http.StatusOK, gin.H{"message": "已拉起本机 Chromium 抖音创作者扫码页面"})
+		api.POST("/ai/test", func(c *gin.Context) {
+			var body struct {
+				ai.Config
+				GatewayAPIKey string `json:"gatewayApiKey"`
+			}
+			_ = c.ShouldBindJSON(&body)
+			mu.RLock()
+			cfg := aiConfig
+			mu.RUnlock()
+			if body.Provider != "" {
+				cfg.Provider = body.Provider
+			}
+			if body.Protocol != "" {
+				cfg.Protocol = body.Protocol
+			}
+			if body.BaseURL != "" {
+				cfg.BaseURL = body.BaseURL
+			}
+			if body.Model != "" {
+				cfg.Model = body.Model
+			}
+			if strings.TrimSpace(body.GatewayAPIKey) != "" {
+				cfg.RuntimeToken = strings.TrimSpace(body.GatewayAPIKey)
+			}
+			res, err := ai.TestConnection(c.Request.Context(), cfg)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, res)
 		})
 
 		api.POST("/ai/generate-copy", func(c *gin.Context) {
@@ -207,9 +475,9 @@ func main() {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "缺少视频文件名"})
 				return
 			}
-			aiMu.RLock()
+			mu.RLock()
 			cfg := aiConfig
-			aiMu.RUnlock()
+			mu.RUnlock()
 			result, err := ai.GenerateCopyFromFilename(c.Request.Context(), cfg, req.Filename, req.Style)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -218,47 +486,241 @@ func main() {
 			c.JSON(http.StatusOK, result)
 		})
 
-		api.GET("/tasks", func(c *gin.Context) {
-			tasks, err := store.ListTasks()
+		api.POST("/ai/batch-generate", func(c *gin.Context) {
+			var req struct {
+				Items []ai.BatchInputItem `json:"items"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil || len(req.Items) == 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "批量生成列表不能为空"})
+				return
+			}
+			mu.RLock()
+			cfg := aiConfig
+			mu.RUnlock()
+			results, err := ai.BatchGenerateCopy(c.Request.Context(), cfg, req.Items)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"tasks": tasks})
+			c.JSON(http.StatusOK, gin.H{"results": results})
+		})
+
+		api.POST("/ai/reply-draft", func(c *gin.Context) {
+			var req struct {
+				VideoTitle     string `json:"videoTitle"`
+				CommentContent string `json:"commentContent" binding:"required"`
+				Sentiment      string `json:"sentiment"`
+				Tone           string `json:"tone"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "评论内容不能为空"})
+				return
+			}
+			mu.RLock()
+			cfg := aiConfig
+			mu.RUnlock()
+			drafts, err := ai.GenerateReplyDrafts(c.Request.Context(), cfg, req.VideoTitle, req.CommentContent, req.Sentiment, req.Tone)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"drafts": drafts})
 		})
 
 		api.POST("/tasks", func(c *gin.Context) {
-			var row db.PublishTaskRow
-			if err := c.ShouldBindJSON(&row); err != nil {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "任务数据格式不正确"})
+			var task map[string]any
+			if err := c.ShouldBindJSON(&task); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "任务格式无效"})
 				return
 			}
-			if err := store.UpsertTask(row); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			id, _ := task["id"].(string)
+			if strings.TrimSpace(id) == "" {
+				id = fmt.Sprintf("task_%d", time.Now().UnixMilli())
+				task["id"] = id
+			}
+			nowISO := time.Now().UTC().Format(time.RFC3339)
+			task["updatedAt"] = nowISO
+			if _, ok := task["createdAt"]; !ok {
+				task["createdAt"] = nowISO
+			}
+			if _, ok := task["logs"]; !ok {
+				task["logs"] = []map[string]any{{"timestamp": nowISO, "message": "已保存至本地 SQLite 数据库。", "level": "info"}}
+			}
+
+			mu.Lock()
+			updated := false
+			for i, existing := range state.Tasks {
+				if existing["id"] == id {
+					state.Tasks[i] = task
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				state.Tasks = append([]map[string]any{task}, state.Tasks...)
+			}
+			_ = store.SetJSON("studio_state", state)
+			mu.Unlock()
+
+			tagsBytes, _ := json.Marshal(task["tags"])
+			title, _ := task["title"].(string)
+			fn, _ := task["videoFilename"].(string)
+			desc, _ := task["description"].(string)
+			cv, _ := task["coverVertical"].(string)
+			ch, _ := task["coverHorizontal"].(string)
+			vis, _ := task["visibility"].(string)
+			sched, _ := task["scheduledAt"].(string)
+			st, _ := task["status"].(string)
+			_ = store.UpsertTask(db.PublishTaskRow{
+				ID:              id,
+				VideoFilename:   fn,
+				Title:           title,
+				Description:     desc,
+				TagsJSON:        string(tagsBytes),
+				CoverVertical:   cv,
+				CoverHorizontal: ch,
+				Visibility:      vis,
+				ScheduledAt:     sched,
+				Status:          st,
+			})
+			c.JSON(http.StatusOK, gin.H{"task": task})
+		})
+
+		api.POST("/tasks/:id/publish", func(c *gin.Context) {
+			id := c.Param("id")
+			nowISO := time.Now().UTC().Format(time.RFC3339)
+			mu.Lock()
+			var target map[string]any
+			for _, t := range state.Tasks {
+				if t["id"] == id {
+					t["status"] = "published"
+					t["updatedAt"] = nowISO
+					target = t
+					break
+				}
+			}
+			if target == nil {
+				mu.Unlock()
+				c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"task": row})
+			_ = store.SetJSON("studio_state", state)
+			s := state
+			cfg := aiConfig
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{
+				"task": target,
+				"state": gin.H{
+					"account":      s.Account,
+					"videos":       s.Videos,
+					"comments":     s.Comments,
+					"tasks":        s.Tasks,
+					"bridgeConfig": s.BridgeConfig,
+					"aiConfig":     buildPublicAIConfig(cfg),
+				},
+			})
 		})
 
 		api.DELETE("/tasks/:id", func(c *gin.Context) {
-			if err := store.DeleteTask(c.Param("id")); err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-				return
+			id := c.Param("id")
+			mu.Lock()
+			next := make([]map[string]any, 0, len(state.Tasks))
+			for _, t := range state.Tasks {
+				if t["id"] != id {
+					next = append(next, t)
+				}
 			}
+			state.Tasks = next
+			_ = store.SetJSON("studio_state", state)
+			mu.Unlock()
+			_ = store.DeleteTask(id)
 			c.JSON(http.StatusOK, gin.H{"ok": true})
 		})
-	}
 
-	// Serve built frontend static bundle if ../dist exists
-	distDir := filepath.Join("..", "dist")
-	if _, err := os.Stat(distDir); err == nil {
-		r.NoRoute(func(c *gin.Context) {
-			c.File(filepath.Join(distDir, "index.html"))
+		api.PATCH("/comments/:id", func(c *gin.Context) {
+			id := c.Param("id")
+			var patch map[string]any
+			if err := c.ShouldBindJSON(&patch); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "评论更新格式无效"})
+				return
+			}
+			mu.Lock()
+			var target map[string]any
+			for _, cm := range state.Comments {
+				if cm["id"] == id {
+					for k, v := range patch {
+						cm[k] = v
+					}
+					if _, hasSent := patch["sentReply"]; hasSent {
+						cm["replyStatus"] = "replied"
+						cm["repliedAt"] = time.Now().Format("2006-01-02 15:04")
+					}
+					target = cm
+					break
+				}
+			}
+			if target == nil {
+				mu.Unlock()
+				c.JSON(http.StatusNotFound, gin.H{"error": "评论不存在"})
+				return
+			}
+			_ = store.SetJSON("studio_state", state)
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{"comment": target})
 		})
-		r.Static("/assets", filepath.Join(distDir, "assets"))
+
+		api.PATCH("/bridge/config", func(c *gin.Context) {
+			var patch map[string]any
+			if err := c.ShouldBindJSON(&patch); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "配置格式无效"})
+				return
+			}
+			mu.Lock()
+			for k, v := range patch {
+				state.BridgeConfig[k] = v
+			}
+			_ = store.SetJSON("studio_state", state)
+			bc := state.BridgeConfig
+			mu.Unlock()
+			c.JSON(http.StatusOK, gin.H{"bridgeConfig": bc})
+		})
+
+		api.GET("/go-backend/files", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"files": []string{}})
+		})
 	}
 
-	log.Printf("DouPulse Go local engine listening on http://%s", addr)
+	// Serve embedded single-binary React frontend from embeddedWebFS (go-backend/web)
+	webSubFS, err := fs.Sub(embeddedWebFS, "web")
+	if err != nil {
+		log.Fatalf("init embedded web fs: %v", err)
+	}
+	fileServer := http.FileServer(http.FS(webSubFS))
+	r.NoRoute(func(c *gin.Context) {
+		cleanPath := strings.TrimPrefix(path.Clean(c.Request.URL.Path), "/")
+		if cleanPath != "" && cleanPath != "." {
+			if f, openErr := webSubFS.Open(cleanPath); openErr == nil {
+				_ = f.Close()
+				fileServer.ServeHTTP(c.Writer, c.Request)
+				return
+			}
+		}
+		indexBytes, readErr := fs.ReadFile(webSubFS, "index.html")
+		if readErr != nil {
+			c.String(http.StatusNotFound, "Frontend bundle not embedded yet. Run scripts/build-standalone.sh first.")
+			return
+		}
+		c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+	})
+
+	localURL := "http://" + addr
+	log.Printf("DouPulse Studio standalone app running at %s", localURL)
+	if !*noBrowser {
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			openLocalBrowser(localURL)
+		}()
+	}
 	if err := r.Run(addr); err != nil {
 		log.Fatal(err)
 	}

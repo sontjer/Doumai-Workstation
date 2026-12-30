@@ -1,39 +1,30 @@
-# 抖脉工作台（DouPulse Studio）— Go 轻量级本地后端
+# 抖脉工作台（DouPulse Studio）— 单文件独立程序构建指南
 
-本目录提供不依赖 Electron、低内存占用的 Go 本地单机引擎（`Gin + 纯 Go SQLite + go-rod 浏览器自动化`），与前端 Web 工作台共享完全一致的 `/api/*` 接口契约。
+本目录基于 **Go 1.23 + Gin + 纯 Go SQLite + go-rod + `//go:embed`** 构建，可将整个 React 前端界面直接打包进**单个可执行文件**中（无需 Node.js、无需 Electron、无需附带 `dist` 目录），双击即可在本地启动并自动打开浏览器。
 
-## 本地一键编译与运行
+## 一键打包成独立可执行程序
 
-1. 构建前端静态资源（在项目根目录执行）：
+### macOS / Linux
+在项目根目录执行：
 ```bash
-npm install
-npm run build
+chmod +x scripts/build-standalone.sh
+./scripts/build-standalone.sh
+```
+生成产物：`release/doupulse-<os>-<arch>`（单文件可直接拷到任意目录运行）。
+
+### Windows (PowerShell)
+在项目根目录执行：
+```powershell
+.\scripts\build-standalone.ps1
+```
+生成产物：`release\doupulse-windows-amd64.exe`（双击运行即可自动打开本地工作台）。
+
+## 运行参数（可选）
+
+```bash
+# 自定义监听地址、数据存储目录或禁止自动打开浏览器
+./doupulse-server -addr 127.0.0.1:8088 -data ./data
+./doupulse-server -no-browser
 ```
 
-2. 配置环境变量并编译运行 Go 后端（在 `go-backend` 目录执行）：
-```bash
-# 方式 A：接入本地化 OpenAI Responses 模型网关（如 Ollama / vLLM / LM Studio / LiteLLM）
-export DOUPULSE_AI_PROVIDER="openai-responses"
-export DOUPULSE_AI_BASE_URL="http://127.0.0.1:11434/v1"
-export DOUPULSE_AI_PROTOCOL="responses"   # 可选 responses 或 chat-completions
-export DOUPULSE_AI_MODEL="qwen2.5:14b"
-# 若自定义网关需要鉴权，可配置服务端环境变量（本地免密网关留空即可）：
-# export OPENAI_GATEWAY_API_KEY="your-gateway-token"
-
-# 方式 B：或切换为 Gemini（需设置 GEMINI_API_KEY）
-# export DOUPULSE_AI_PROVIDER="gemini"
-
-export DOUPULSE_ADDR="127.0.0.1:8088"
-export DOUPULSE_DATA_DIR="./data"
-
-go mod tidy
-go build -o doupulse-server .
-./doupulse-server
-```
-
-3. 打开浏览器访问 `http://127.0.0.1:8088` 即可完全本地化运行（数据存储在 `./data/doupulse.db`，登录态保存在 `./data/chromium-profile`）。
-
-## 核心特性
-- **极简轻量**：纯 Go 编译单文件，常驻内存约 25–45 MB（相比 Electron 客户端减少约 85% 占用）。
-- **无 CGO SQLite**：使用 `modernc.org/sqlite`，跨 Windows / macOS / Linux 零依赖直接编译。
-- **抖音扫码自动化**：使用 `go-rod` 驱动本机 Chromium，仅限访问官方 `creator.douyin.com`，支持本地定时发布队列与双比例封面上传。
+启动后访问 `http://127.0.0.1:8088`，即可在左侧 **「AI 模型配置」** 中直接设置你的本地模型网关 Base URL（OpenAI Responses `/responses` 或 `/chat/completions`）、模型名称与访问 Key。数据自动保存在可执行程序同级的 `./data/doupulse.db` 中。
