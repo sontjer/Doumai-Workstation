@@ -97,10 +97,23 @@ func ValidateBaseURL(raw string) (string, error) {
 		return "", errors.New("baseUrl must not embed credentials")
 	}
 	host := strings.ToLower(u.Hostname())
-	if host == "169.254.169.254" || host == "metadata.google.internal" || host == "0.0.0.0" || strings.HasPrefix(host, "169.254.") {
+	if host == "169.254.169.254" ||
+		host == "metadata.google.internal" ||
+		host == "0.0.0.0" ||
+		strings.HasPrefix(host, "169.254.") ||
+		strings.HasPrefix(host, "fe80:") {
 		return "", errors.New("blocked metadata/link-local gateway host")
 	}
 	return trimmed, nil
+}
+
+func truncateErrorBody(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	runes := []rune(s)
+	if len(runes) > 280 {
+		return string(runes[:280]) + "..."
+	}
+	return s
 }
 
 func stripCodeFence(s string) string {
@@ -234,12 +247,12 @@ func callOpenAIRaw(ctx context.Context, cfg Config, systemPrompt, userPrompt, sc
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("openai gateway error (%d): %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("openai gateway error (%d): %s", resp.StatusCode, truncateErrorBody(body))
 	}
 	text := stripCodeFence(extractOpenAIResponsesText(body))
 	if text == "" {
@@ -287,12 +300,12 @@ func callGeminiRaw(ctx context.Context, systemPrompt, userPrompt string, schema 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("gemini api error (%d): %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("gemini api error (%d): %s", resp.StatusCode, truncateErrorBody(body))
 	}
 	var envelope struct {
 		OutputText string `json:"output_text"`

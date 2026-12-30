@@ -10,6 +10,7 @@ import {
   testAIConnection,
 } from './server/gemini.ts';
 import {
+  clearRuntimePrivateCookie,
   deleteTaskById,
   getEffectiveGatewayToken,
   getPublicState,
@@ -18,6 +19,7 @@ import {
   maskCookie,
   resetToDemoState,
   saveStore,
+  setRuntimePrivateCookie,
   updateAccount,
   updateAIConfig,
   updateBridgeConfig,
@@ -72,7 +74,8 @@ async function bootstrap() {
         return;
       }
       const masked = maskCookie(cookie);
-      const account = updateAccount((acc, store) => {
+      setRuntimePrivateCookie(cookie);
+      const account = updateAccount((acc) => {
         acc.connected = true;
         acc.connectionMode = 'cookie';
         acc.cookieMasked = masked;
@@ -83,13 +86,13 @@ async function bootstrap() {
           acc.douyinId = douyinId.trim().slice(0, 40);
         }
         acc.lastSyncedAt = new Date().toISOString();
-        store._privateCookie = cookie.trim();
       });
-      res.json({ account, message: 'Cookie 已在本地服务端安全保存并完成账号接入。' });
+      res.json({ account, message: 'Cookie 已在本地服务端内存安全留存并完成账号接入。' });
       return;
     }
 
     if (mode === 'demo') {
+      clearRuntimePrivateCookie();
       const state = resetToDemoState();
       res.json({ account: state.account, message: '已切换至本地示范创作者数据。' });
       return;
@@ -99,12 +102,12 @@ async function bootstrap() {
   });
 
   app.post('/api/account/disconnect', (_req, res) => {
-    const account = updateAccount((acc, store) => {
+    clearRuntimePrivateCookie();
+    const account = updateAccount((acc) => {
       acc.connected = false;
       acc.cookieMasked = undefined;
-      delete store._privateCookie;
     });
-    res.json({ account, message: '已断开本地登录态并清除服务端缓存凭证。' });
+    res.json({ account, message: '已断开本地登录态并清除服务端内存凭证。' });
   });
 
   app.post('/api/account/qr/init', (_req, res) => {

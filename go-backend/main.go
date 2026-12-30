@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -127,6 +129,48 @@ func openLocalBrowser(localURL string) {
 		cmd = exec.Command("xdg-open", localURL)
 	}
 	_ = cmd.Start()
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isLoopbackOrigin(rawOrigin string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
+}
+
+func isLoopbackClient(c *gin.Context) bool {
+	ipStr := c.ClientIP()
+	if ipStr == "" {
+		if host, _, err := net.SplitHostPort(c.Request.RemoteAddr); err == nil {
+			ipStr = host
+		} else {
+			ipStr = c.Request.RemoteAddr
+		}
+	}
+	return isLoopbackHost(ipStr)
+}
+
+func writeJSONBytes(c *gin.Context, status int, raw []byte, err error) {
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "序列化响应数据失败"})
+		return
+	}
+	c.Data(status, "application/json; charset=utf-8", raw)
 }
 
 func toInt64(v any) int64 {
@@ -343,17 +387,35 @@ func main() {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
-	// Loopback CORS for dev convenience
+	// Strict loopback CORS + cross-site request guard (prevents external websites from invoking local APIs)
 	r.Use(func(c *gin.Context) {
-		origin := c.GetHeader("Origin")
-		if strings.HasPrefix(origin, "http://127.0.0.1:") || strings.HasPrefix(origin, "http://localhost:") {
+		origin := strings.TrimSpace(c.GetHeader("Origin"))
+		originAllowed := origin != "" && isLoopbackOrigin(origin)
+		if originAllowed {
 			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Vary", "Origin")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Content-Type")
 		}
 		if c.Request.Method == http.MethodOptions {
+			if origin != "" && !originAllowed {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
 			c.AbortWithStatus(http.StatusNoContent)
 			return
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+			if origin != "" && !originAllowed {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "仅允许本机页面访问本地工作台接口"})
+				return
+			}
+			fetchSite := strings.ToLower(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")))
+			if fetchSite == "cross-site" && !originAllowed {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "已拦截来自外部站点的跨站请求"})
+				return
+			}
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<20)
 		}
 		c.Next()
 	})
@@ -375,17 +437,16 @@ func main() {
 
 		api.GET("/studio/state", func(c *gin.Context) {
 			mu.RLock()
-			s := state
-			cfg := aiConfig
-			mu.RUnlock()
-			c.JSON(http.StatusOK, gin.H{
-				"account":      s.Account,
-				"videos":       s.Videos,
-				"comments":     s.Comments,
-				"tasks":        s.Tasks,
-				"bridgeConfig": s.BridgeConfig,
-				"aiConfig":     buildPublicAIConfig(cfg),
+			raw, err := json.Marshal(gin.H{
+				"account":      state.Account,
+				"videos":       state.Videos,
+				"comments":     state.Comments,
+				"tasks":        state.Tasks,
+				"bridgeConfig": state.BridgeConfig,
+				"aiConfig":     buildPublicAIConfig(aiConfig),
 			})
+			mu.RUnlock()
+			writeJSONBytes(c, http.StatusOK, raw, err)
 		})
 
 		api.POST("/account/connect", func(c *gin.Context) {
@@ -401,9 +462,9 @@ func main() {
 				mu.Lock()
 				state = defaultStudioState(addr, dataDir)
 				_ = store.SetJSON("studio_state", state)
-				acc := state.Account
+				raw, err := json.Marshal(gin.H{"account": state.Account, "message": "已切换为示范创作者数据"})
 				mu.Unlock()
-				c.JSON(http.StatusOK, gin.H{"account": acc, "message": "已切换为示范创作者数据"})
+				writeJSONBytes(c, http.StatusOK, raw, err)
 				return
 			}
 
@@ -424,12 +485,12 @@ func main() {
 			applySyncedCreator(&state, synced, "cookie")
 			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
-			acc := state.Account
-			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{
-				"account": acc,
+			raw, marshalErr := json.Marshal(gin.H{
+				"account": state.Account,
 				"message": fmt.Sprintf("Cookie 验证成功，已自动读取 UP 主「%s」的真实数据。", synced.Nickname),
 			})
+			mu.Unlock()
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.POST("/account/disconnect", func(c *gin.Context) {
@@ -437,28 +498,36 @@ func main() {
 			state.Account["connected"] = false
 			delete(state.Account, "cookieMasked")
 			_ = store.SetJSON("studio_state", state)
-			acc := state.Account
+			raw, err := json.Marshal(gin.H{"account": state.Account, "message": "已断开账号连接"})
 			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"account": acc, "message": "已断开账号连接"})
+			writeJSONBytes(c, http.StatusOK, raw, err)
 		})
 
 		type qrJob struct {
-			SessionID string `json:"sessionId"`
-			Status    string `json:"status"` // waiting | syncing | confirmed | failed
-			Message   string `json:"message"`
-			Error     string `json:"error,omitempty"`
+			SessionID string    `json:"sessionId"`
+			Status    string    `json:"status"` // waiting | syncing | confirmed | failed
+			Message   string    `json:"message"`
+			Error     string    `json:"error,omitempty"`
+			CreatedAt time.Time `json:"-"`
 		}
 		var qrMu sync.RWMutex
 		qrJobs := map[string]*qrJob{}
 
 		api.POST("/account/qr/init", func(c *gin.Context) {
-			sessionID := fmt.Sprintf("qr_%d", time.Now().UnixMilli())
+			now := time.Now()
+			sessionID := fmt.Sprintf("qr_%d", now.UnixMilli())
 			job := &qrJob{
 				SessionID: sessionID,
 				Status:    "waiting",
 				Message:   "正在启动本机浏览器打开抖音创作者中心...",
+				CreatedAt: now,
 			}
 			qrMu.Lock()
+			for k, existing := range qrJobs {
+				if existing == nil || now.Sub(existing.CreatedAt) > 15*time.Minute {
+					delete(qrJobs, k)
+				}
+			}
 			qrJobs[sessionID] = job
 			qrMu.Unlock()
 
@@ -521,15 +590,15 @@ func main() {
 				return
 			}
 			mu.RLock()
-			acc := state.Account
-			mu.RUnlock()
-			c.JSON(http.StatusOK, gin.H{
+			raw, err := json.Marshal(gin.H{
 				"sessionId": snapshot.SessionID,
 				"status":    snapshot.Status,
 				"message":   snapshot.Message,
 				"error":     snapshot.Error,
-				"account":   acc,
+				"account":   state.Account,
 			})
+			mu.RUnlock()
+			writeJSONBytes(c, http.StatusOK, raw, err)
 		})
 
 		api.POST("/account/qr/confirm", func(c *gin.Context) {
@@ -545,22 +614,28 @@ func main() {
 			applySyncedCreator(&state, synced, "qr")
 			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
-			acc := state.Account
+			raw, marshalErr := json.Marshal(gin.H{"account": state.Account, "status": "confirmed"})
 			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"account": acc, "status": "confirmed"})
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.GET("/account/sync/debug", func(c *gin.Context) {
+			if !isLoopbackClient(c) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "同步诊断接口仅限本机回环地址访问"})
+				return
+			}
 			mu.RLock()
 			diag := lastSyncDiag
-			mu.RUnlock()
 			if diag == nil {
+				mu.RUnlock()
 				c.JSON(http.StatusOK, gin.H{
 					"message": "尚未执行同步，请先在首页点击「同步最新数据」后再刷新本页面。",
 				})
 				return
 			}
-			c.JSON(http.StatusOK, diag)
+			raw, err := json.Marshal(diag)
+			mu.RUnlock()
+			writeJSONBytes(c, http.StatusOK, raw, err)
 		})
 
 		api.POST("/account/sync", func(c *gin.Context) {
@@ -581,9 +656,6 @@ func main() {
 			applySyncedCreator(&state, synced, modeStr)
 			lastSyncDiag = synced.Diagnostic
 			_ = store.SetJSON("studio_state", state)
-			s := state
-			cfg := aiConfig
-			mu.Unlock()
 
 			dFollowers := synced.Followers - prevFollowers
 			if dFollowers < 0 {
@@ -593,17 +665,19 @@ func main() {
 			if dLikes < 0 {
 				dLikes = 0
 			}
-			c.JSON(http.StatusOK, gin.H{
+			raw, marshalErr := json.Marshal(gin.H{
 				"state": gin.H{
-					"account":      s.Account,
-					"videos":       s.Videos,
-					"comments":     s.Comments,
-					"tasks":        s.Tasks,
-					"bridgeConfig": s.BridgeConfig,
-					"aiConfig":     buildPublicAIConfig(cfg),
+					"account":      state.Account,
+					"videos":       state.Videos,
+					"comments":     state.Comments,
+					"tasks":        state.Tasks,
+					"bridgeConfig": state.BridgeConfig,
+					"aiConfig":     buildPublicAIConfig(aiConfig),
 				},
 				"syncedDelta": gin.H{"views": 0, "likes": dLikes, "followers": dFollowers},
 			})
+			mu.Unlock()
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.GET("/ai/config", func(c *gin.Context) {
@@ -776,6 +850,16 @@ func main() {
 				task["logs"] = []map[string]any{{"timestamp": nowISO, "message": "已保存至本地 SQLite 数据库。", "level": "info"}}
 			}
 
+			tagsBytes, _ := json.Marshal(task["tags"])
+			title, _ := task["title"].(string)
+			fn, _ := task["videoFilename"].(string)
+			desc, _ := task["description"].(string)
+			cv, _ := task["coverVertical"].(string)
+			ch, _ := task["coverHorizontal"].(string)
+			vis, _ := task["visibility"].(string)
+			sched, _ := task["scheduledAt"].(string)
+			st, _ := task["status"].(string)
+
 			mu.Lock()
 			updated := false
 			for i, existing := range state.Tasks {
@@ -789,17 +873,9 @@ func main() {
 				state.Tasks = append([]map[string]any{task}, state.Tasks...)
 			}
 			_ = store.SetJSON("studio_state", state)
+			raw, marshalErr := json.Marshal(gin.H{"task": task})
 			mu.Unlock()
 
-			tagsBytes, _ := json.Marshal(task["tags"])
-			title, _ := task["title"].(string)
-			fn, _ := task["videoFilename"].(string)
-			desc, _ := task["description"].(string)
-			cv, _ := task["coverVertical"].(string)
-			ch, _ := task["coverHorizontal"].(string)
-			vis, _ := task["visibility"].(string)
-			sched, _ := task["scheduledAt"].(string)
-			st, _ := task["status"].(string)
 			_ = store.UpsertTask(db.PublishTaskRow{
 				ID:              id,
 				VideoFilename:   fn,
@@ -812,7 +888,7 @@ func main() {
 				ScheduledAt:     sched,
 				Status:          st,
 			})
-			c.JSON(http.StatusOK, gin.H{"task": task})
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.POST("/tasks/:id/publish", func(c *gin.Context) {
@@ -834,20 +910,19 @@ func main() {
 				return
 			}
 			_ = store.SetJSON("studio_state", state)
-			s := state
-			cfg := aiConfig
-			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{
+			raw, marshalErr := json.Marshal(gin.H{
 				"task": target,
 				"state": gin.H{
-					"account":      s.Account,
-					"videos":       s.Videos,
-					"comments":     s.Comments,
-					"tasks":        s.Tasks,
-					"bridgeConfig": s.BridgeConfig,
-					"aiConfig":     buildPublicAIConfig(cfg),
+					"account":      state.Account,
+					"videos":       state.Videos,
+					"comments":     state.Comments,
+					"tasks":        state.Tasks,
+					"bridgeConfig": state.BridgeConfig,
+					"aiConfig":     buildPublicAIConfig(aiConfig),
 				},
 			})
+			mu.Unlock()
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.DELETE("/tasks/:id", func(c *gin.Context) {
@@ -868,7 +943,12 @@ func main() {
 
 		api.PATCH("/comments/:id", func(c *gin.Context) {
 			id := c.Param("id")
-			var patch map[string]any
+			var patch struct {
+				DraftReply  *string `json:"draftReply"`
+				ReplyStatus *string `json:"replyStatus"`
+				SentReply   *string `json:"sentReply"`
+				Sentiment   *string `json:"sentiment"`
+			}
 			if err := c.ShouldBindJSON(&patch); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "评论更新格式无效"})
 				return
@@ -877,12 +957,33 @@ func main() {
 			var target map[string]any
 			for _, cm := range state.Comments {
 				if cm["id"] == id {
-					for k, v := range patch {
-						cm[k] = v
+					if patch.DraftReply != nil {
+						r := []rune(*patch.DraftReply)
+						if len(r) > 400 {
+							r = r[:400]
+						}
+						cm["draftReply"] = string(r)
 					}
-					if _, hasSent := patch["sentReply"]; hasSent {
+					if patch.ReplyStatus != nil {
+						st := *patch.ReplyStatus
+						if st == "pending" || st == "drafted" || st == "replied" {
+							cm["replyStatus"] = st
+						}
+					}
+					if patch.SentReply != nil {
+						r := []rune(*patch.SentReply)
+						if len(r) > 400 {
+							r = r[:400]
+						}
+						cm["sentReply"] = string(r)
 						cm["replyStatus"] = "replied"
 						cm["repliedAt"] = time.Now().Format("2006-01-02 15:04")
+					}
+					if patch.Sentiment != nil {
+						s := *patch.Sentiment
+						if s == "positive" || s == "question" || s == "negative" || s == "neutral" {
+							cm["sentiment"] = s
+						}
 					}
 					target = cm
 					break
@@ -894,24 +995,55 @@ func main() {
 				return
 			}
 			_ = store.SetJSON("studio_state", state)
+			raw, marshalErr := json.Marshal(gin.H{"comment": target})
 			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"comment": target})
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.PATCH("/bridge/config", func(c *gin.Context) {
-			var patch map[string]any
+			var patch struct {
+				Mode         *string `json:"mode"`
+				GoServerURL  *string `json:"goServerUrl"`
+				Headless     *bool   `json:"headless"`
+				ChromiumPath *string `json:"chromiumPath"`
+				DataDir      *string `json:"dataDir"`
+			}
 			if err := c.ShouldBindJSON(&patch); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "配置格式无效"})
 				return
 			}
+			if patch.GoServerURL != nil && !isLoopbackOrigin(*patch.GoServerURL) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "本地 Go 服务地址仅允许本机回环地址（127.0.0.1 或 localhost）"})
+				return
+			}
 			mu.Lock()
-			for k, v := range patch {
-				state.BridgeConfig[k] = v
+			if patch.Mode != nil && (*patch.Mode == "embedded" || *patch.Mode == "go-local") {
+				state.BridgeConfig["mode"] = *patch.Mode
+			}
+			if patch.GoServerURL != nil {
+				state.BridgeConfig["goServerUrl"] = strings.TrimRight(strings.TrimSpace(*patch.GoServerURL), "/")
+			}
+			if patch.Headless != nil {
+				state.BridgeConfig["headless"] = *patch.Headless
+			}
+			if patch.ChromiumPath != nil {
+				r := []rune(strings.TrimSpace(*patch.ChromiumPath))
+				if len(r) > 260 {
+					r = r[:260]
+				}
+				state.BridgeConfig["chromiumPath"] = string(r)
+			}
+			if patch.DataDir != nil {
+				r := []rune(strings.TrimSpace(*patch.DataDir))
+				if len(r) > 260 {
+					r = r[:260]
+				}
+				state.BridgeConfig["dataDir"] = string(r)
 			}
 			_ = store.SetJSON("studio_state", state)
-			bc := state.BridgeConfig
+			raw, marshalErr := json.Marshal(gin.H{"bridgeConfig": state.BridgeConfig})
 			mu.Unlock()
-			c.JSON(http.StatusOK, gin.H{"bridgeConfig": bc})
+			writeJSONBytes(c, http.StatusOK, raw, marshalErr)
 		})
 
 		api.GET("/go-backend/files", func(c *gin.Context) {
@@ -950,7 +1082,13 @@ func main() {
 			openLocalBrowser(localURL)
 		}()
 	}
-	if err := r.Run(addr); err != nil {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }

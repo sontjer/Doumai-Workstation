@@ -12,16 +12,26 @@ import type {
 } from '../src/types/studio.ts';
 import { validateAiGatewayBaseUrl } from './gemini.ts';
 
-interface InternalStore extends StudioStateResponse {
-  // Stored strictly server-side, never returned in client responses
-  _privateCookie?: string;
-}
+type InternalStore = StudioStateResponse;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.resolve(DATA_DIR, 'studio-store.json');
 
 // Kept strictly in server process memory — never persisted to plaintext JSON files or returned to browser
 let runtimeGatewayToken = '';
+let runtimePrivateCookie = '';
+
+export function setRuntimePrivateCookie(cookie: string): void {
+  runtimePrivateCookie = cookie.trim();
+}
+
+export function clearRuntimePrivateCookie(): void {
+  runtimePrivateCookie = '';
+}
+
+export function hasRuntimePrivateCookie(): boolean {
+  return runtimePrivateCookie.length > 0;
+}
 
 function maskToken(token: string): string {
   const t = token.trim();
@@ -401,12 +411,20 @@ export function loadStore(): InternalStore {
   if (fs.existsSync(STORE_FILE)) {
     try {
       const raw = fs.readFileSync(STORE_FILE, 'utf-8');
-      const parsed = JSON.parse(raw) as InternalStore;
+      const parsed = JSON.parse(raw) as InternalStore & { _privateCookie?: string };
       if (parsed && parsed.account && Array.isArray(parsed.videos)) {
+        let hadLegacyCookie = false;
+        if ('_privateCookie' in parsed) {
+          delete parsed._privateCookie;
+          hadLegacyCookie = true;
+        }
         if (!parsed.aiConfig) {
           parsed.aiConfig = createDefaultAIConfig();
         }
         cachedStore = parsed;
+        if (hadLegacyCookie) {
+          saveStore(cachedStore);
+        }
         return cachedStore;
       }
     } catch {
@@ -421,8 +439,10 @@ export function loadStore(): InternalStore {
 export function saveStore(store: InternalStore): void {
   ensureDataDir();
   cachedStore = store;
+  const sanitized = { ...store } as InternalStore & { _privateCookie?: string };
+  delete sanitized._privateCookie;
   const tmpFile = path.resolve(DATA_DIR, `studio-store.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
+  fs.writeFileSync(tmpFile, JSON.stringify(sanitized, null, 2), 'utf-8');
   fs.renameSync(tmpFile, STORE_FILE);
 }
 

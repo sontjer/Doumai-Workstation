@@ -38,6 +38,14 @@ type RodEngine struct {
 	UserDataDir  string
 	ChromiumPath string
 	Headless     bool
+	browserMu    sync.Mutex
+}
+
+func (e *RodEngine) acquireBrowserLock() (func(), error) {
+	if !e.browserMu.TryLock() {
+		return nil, errors.New("当前已有扫码、同步或发布任务正在使用本机浏览器，请等待完成后再试")
+	}
+	return func() { e.browserMu.Unlock() }, nil
 }
 
 type PublishPayload struct {
@@ -256,6 +264,11 @@ func (e *RodEngine) OpenQRLoginAndSync(
 	if err := validateDouyinURL(CreatorHomeURL); err != nil {
 		return nil, err
 	}
+	release, err := e.acquireBrowserLock()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if onProgress != nil {
 		onProgress("waiting", "正在拉起本机浏览器，打开抖音创作者中心...")
 	}
@@ -346,6 +359,12 @@ func (e *RodEngine) SyncWithSavedSession(
 	ctx context.Context,
 	onProgress func(status, message string),
 ) (*SyncedCreatorResult, error) {
+	release, err := e.acquireBrowserLock()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	browser, err := e.launchBrowser(e.Headless)
 	if err != nil {
 		return nil, err
@@ -398,6 +417,11 @@ func (e *RodEngine) ImportCookieAndSync(
 	if len(params) == 0 {
 		return nil, errors.New("未解析到有效 Cookie 键值对")
 	}
+	release, err := e.acquireBrowserLock()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	browser, err := e.launchBrowser(e.Headless)
 	if err != nil {
@@ -1050,19 +1074,19 @@ func (e *RodEngine) scrapeCreatorWorkspace(
 		result.VideoCount = int64(len(result.Videos))
 	}
 
-	// Safe diagnostic snapshot (no cookies or tokens) exposed at /api/account/sync/debug
+	// Safe diagnostic snapshot (no cookies, tokens, or raw dashboard text) exposed at loopback /api/account/sync/debug
 	result.Diagnostic = map[string]any{
-		"syncedAt":            time.Now().UTC().Format(time.RFC3339),
-		"videosCount":         len(result.Videos),
-		"videosWithComments":  videosWithComments,
-		"commentsCount":       len(result.Comments),
-		"noticeParsedCount":   noticeParsedCount,
-		"selectFetchCount":    selectFetchCount,
-		"selectQueryKeys":     selectQueryKeys,
-		"cdpCommentAPICount":  commentURLCount,
-		"commentPageUI":       uiInfoRaw,
-		"capturedCommentAPIs": diagAPIs,
-		"commentDomPreview":   domPreview,
+		"syncedAt":             time.Now().UTC().Format(time.RFC3339),
+		"videosCount":          len(result.Videos),
+		"videosWithComments":   videosWithComments,
+		"commentsCount":        len(result.Comments),
+		"noticeParsedCount":    noticeParsedCount,
+		"selectFetchCount":     selectFetchCount,
+		"selectQueryKeys":      selectQueryKeys,
+		"cdpCommentAPICount":   commentURLCount,
+		"commentPageUI":        uiInfoRaw,
+		"capturedCommentAPIs":  diagAPIs,
+		"commentDomPreviewLen": len([]rune(domPreview)),
 	}
 
 	log.Printf("[douyin] sync finished: nickname=%s douyinId=%s followers=%d videos=%d (withComments=%d) comments=%d (notice=%d select=%d)",
@@ -1746,6 +1770,11 @@ func (e *RodEngine) PublishVideo(ctx context.Context, payload PublishPayload) er
 	if _, err := os.Stat(payload.VideoPath); err != nil {
 		return fmt.Errorf("video file not found: %w", err)
 	}
+	release, err := e.acquireBrowserLock()
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	browser, err := e.launchBrowser(e.Headless)
 	if err != nil {

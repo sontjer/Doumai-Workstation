@@ -41,6 +41,10 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	conn.SetMaxOpenConns(1)
+	if _, err := conn.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;`); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("configure sqlite pragmas: %w", err)
+	}
 
 	schema := `
 	CREATE TABLE IF NOT EXISTS kv_state (
