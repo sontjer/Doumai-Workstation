@@ -123,11 +123,13 @@ export default function App() {
         <div>
           {/* Brand Header */}
           <div className="h-16 px-5 border-b border-white/[0.08] flex items-center justify-between">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="w-7 h-7 rounded-lg bg-[#FE2C55] flex items-center justify-center font-mono text-xs font-bold text-white shrink-0">
-                DP
-              </span>
-              <span className="text-[15px] font-semibold tracking-tight text-white whitespace-nowrap">
+            <div className="flex flex-col justify-center min-w-0">
+              <img
+                src="/assets/sontjer-logo.png"
+                alt="SONTJER"
+                className="h-[26px] w-auto object-contain object-left select-none"
+              />
+              <span className="text-[10px] tracking-[0.14em] text-[#64748B] mt-0.5 leading-none">
                 抖脉工作台
               </span>
             </div>
@@ -225,8 +227,8 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-[#64748B] hidden sm:inline whitespace-nowrap">
-                抖脉工作台
+              <span className="text-[#94A3B8] hidden sm:inline whitespace-nowrap tracking-wider font-medium">
+                SONTJER
               </span>
               <span className="text-[#475569] hidden sm:inline" aria-hidden="true">
                 /
