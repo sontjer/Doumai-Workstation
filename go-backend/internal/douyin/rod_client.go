@@ -182,6 +182,8 @@ func applyStealth(page *rod.Page) {
 						try {
 							if (!this.responseType || this.responseType === 'text') {
 								pushEntry(this.responseURL || this.__dpUrl, this.status, this.responseText);
+							} else if (this.responseType === 'json' && this.response) {
+								pushEntry(this.responseURL || this.__dpUrl, this.status, JSON.stringify(this.response));
 							}
 						} catch (_) {}
 					});
@@ -2350,3 +2352,666 @@ func (e *RodEngine) PublishVideo(ctx context.Context, payload PublishPayload) er
 	}
 	return nil
 }
+
+type ReplyCommentPayload struct {
+	CommentID      string
+	VideoID        string
+	RawItemID      string
+	VideoTitle     string
+	AuthorName     string
+	CommentContent string
+	ReplyText      string
+}
+
+type replyTappedResp struct {
+	URL    string `json:"url"`
+	Status int    `json:"status"`
+	Body   string `json:"body"`
+}
+
+func sanitizeDiagURLPath(rawURL string) string {
+	pathOnly := rawURL
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		pathOnly = u.Host + u.Path
+	} else if idx := strings.Index(pathOnly, "?"); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	return pathOnly
+}
+
+func isCommentWriteEndpoint(urlLower string) bool {
+	if !strings.Contains(urlLower, "douyin.com") && !strings.Contains(urlLower, "amemv.com") && !strings.Contains(urlLower, "snssdk.com") && !strings.HasPrefix(urlLower, "/") {
+		return false
+	}
+	if strings.Contains(urlLower, "/comment/list") ||
+		strings.Contains(urlLower, "/list/select") ||
+		strings.Contains(urlLower, "/aweme/v1/notice") ||
+		strings.Contains(urlLower, "/user/info") ||
+		strings.Contains(urlLower, "/browser-settings") ||
+		strings.Contains(urlLower, "/abtest") ||
+		strings.Contains(urlLower, "/item/list") {
+		return false
+	}
+	return strings.Contains(urlLower, "comment") || strings.Contains(urlLower, "reply")
+}
+
+func extractReplyAPIStatus(obj map[string]any) (hasCode bool, code int64, msg string, hasCommentData bool) {
+	if obj == nil {
+		return false, 0, "", false
+	}
+	for _, k := range []string{"status_code", "statusCode", "code", "error_code", "err_no", "errno"} {
+		if v, ok := obj[k]; ok && v != nil {
+			if n, ok2 := getSignedInt64(v); ok2 {
+				hasCode = true
+				code = n
+				break
+			}
+		}
+	}
+	msg = getString(obj, "status_msg", "statusMsg", "message", "msg", "errmsg", "prompts")
+	for _, bk := range []string{"base_resp", "BaseResp"} {
+		if br, ok := obj[bk].(map[string]any); ok && br != nil {
+			if !hasCode {
+				for _, k := range []string{"status_code", "StatusCode", "code"} {
+					if v, ok2 := br[k]; ok2 && v != nil {
+						if n, ok3 := getSignedInt64(v); ok3 {
+							hasCode = true
+							code = n
+							break
+						}
+					}
+				}
+			}
+			if msg == "" {
+				msg = getString(br, "status_msg", "StatusMessage", "statusMsg", "message")
+			}
+		}
+	}
+	for _, ck := range []string{"comment", "comment_info", "cid", "comment_id", "reply_id", "reply_comment"} {
+		if v, ok := obj[ck]; ok && v != nil {
+			hasCommentData = true
+			break
+		}
+	}
+	if !hasCommentData {
+		if data, ok := obj["data"].(map[string]any); ok && data != nil {
+			for _, ck := range []string{"comment", "comment_info", "cid", "comment_id", "reply_id", "reply_comment"} {
+				if v, ok2 := data[ck]; ok2 && v != nil {
+					hasCommentData = true
+					break
+				}
+			}
+		}
+	}
+	return hasCode, code, msg, hasCommentData
+}
+
+// ReplyComment opens Douyin Creator Center's comment management page with the saved Chromium profile,
+// locates the target comment, submits the reply via native CDP input/click events, and verifies Douyin's API receipt.
+func (e *RodEngine) ReplyComment(ctx context.Context, payload ReplyCommentPayload) (map[string]any, error) {
+	replyText := strings.TrimSpace(payload.ReplyText)
+	if replyText == "" {
+		return nil, errors.New("回复内容不能为空")
+	}
+	if err := validateDouyinURL(CreatorCommentURL); err != nil {
+		return nil, err
+	}
+
+	diag := map[string]any{
+		"at":          time.Now().Format("2006-01-02 15:04:05"),
+		"commentId":   payload.CommentID,
+		"videoTitle":  payload.VideoTitle,
+		"authorName":  payload.AuthorName,
+		"step":        "init",
+		"confirmed":   false,
+		"actions":     []string{},
+		"postAPIs":    []map[string]any{},
+	}
+	appendAction := func(act string) {
+		if list, ok := diag["actions"].([]string); ok {
+			diag["actions"] = append(list, act)
+		}
+	}
+
+	release, err := e.acquireBrowserLock()
+	if err != nil {
+		diag["step"] = "browser_busy"
+		return diag, err
+	}
+	defer release()
+
+	browser, err := e.launchBrowser(e.Headless)
+	if err != nil {
+		diag["step"] = "launch_failed"
+		return diag, fmt.Errorf("启动本机浏览器失败: %w", err)
+	}
+	defer browser.Close()
+
+	page, err := e.openStealthPage(ctx, browser, CreatorCommentURL)
+	if err != nil {
+		diag["step"] = "open_page_failed"
+		return diag, fmt.Errorf("打开抖音评论管理页失败: %w", err)
+	}
+	time.Sleep(4 * time.Second)
+
+	loggedPage, ok := findLoggedInCreatorPage(browser, page)
+	if !ok {
+		diag["step"] = "not_logged_in"
+		return diag, errors.New("本地抖音登录态已失效或尚未登录，请先重新扫码登录")
+	}
+	page = loggedPage.Context(ctx)
+	if info, infoErr := page.Info(); infoErr == nil {
+		diag["pageUrl"] = sanitizeDiagURLPath(info.URL)
+		if !strings.Contains(strings.ToLower(info.URL), "/interactive/comment") {
+			_ = page.Navigate(CreatorCommentURL)
+			_ = page.WaitLoad()
+			time.Sleep(4 * time.Second)
+		}
+	}
+
+	locateCommentJS := `(targetContent, targetAuthor) => {
+		const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+		const fullContent = norm(targetContent);
+		const author = norm(targetAuthor);
+		if (!fullContent) return JSON.stringify({ found: false, reason: 'empty_target' });
+
+		const snippets = [];
+		if (fullContent.length > 0) snippets.push(fullContent.slice(0, 24));
+		if (fullContent.length > 10) snippets.push(fullContent.slice(0, 12));
+		const plain = fullContent.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+		if (plain.length >= 6) snippets.push(plain.slice(0, 14));
+
+		// Clear prior tags
+		document.querySelectorAll('[data-dp-reply-row]').forEach(el => el.removeAttribute('data-dp-reply-row'));
+		document.querySelectorAll('[data-dp-reply-trigger]').forEach(el => el.removeAttribute('data-dp-reply-trigger'));
+
+		const isVisible = (el) => {
+			if (!el) return false;
+			const rect = el.getBoundingClientRect();
+			if (rect.width <= 0 || rect.height <= 0) return false;
+			const st = window.getComputedStyle(el);
+			return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+		};
+
+		const candidates = [];
+		const all = Array.from(document.querySelectorAll('button, [role="button"], span, div, a'));
+		for (const el of all) {
+			if (el.children.length > 2) continue;
+			const txt = norm(el.innerText);
+			if (txt !== '回复') continue;
+			if (!isVisible(el)) continue;
+
+			let card = el.parentElement;
+			let matchedCard = null;
+			for (let depth = 0; depth < 10 && card && card !== document.body; depth++) {
+				const cardTxt = norm(card.innerText);
+				if (cardTxt.length >= fullContent.length && cardTxt.length <= 1600) {
+					const cardPlain = cardTxt.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+					let contentHit = false;
+					for (const sn of snippets) {
+						if (sn && (cardTxt.includes(sn) || (plain.length >= 6 && cardPlain.includes(sn)))) {
+							contentHit = true;
+							break;
+						}
+					}
+					if (contentHit) {
+						matchedCard = card;
+						break;
+					}
+				}
+				card = card.parentElement;
+			}
+
+			if (matchedCard) {
+				const cardTxt = norm(matchedCard.innerText);
+				let score = 1000 - Math.min(cardTxt.length, 900);
+				if (cardTxt.includes(fullContent)) score += 500;
+				const authorHit = Boolean(author && cardTxt.includes(author));
+				if (authorHit) score += 300;
+				candidates.push({ btn: el, card: matchedCard, score, authorHit, cardLen: cardTxt.length });
+			}
+		}
+
+		if (candidates.length === 0) {
+			return JSON.stringify({ found: false });
+		}
+		candidates.sort((a, b) => b.score - a.score);
+		const best = candidates[0];
+		best.card.setAttribute('data-dp-reply-row', '1');
+		best.btn.setAttribute('data-dp-reply-trigger', '1');
+		try { best.btn.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+		return JSON.stringify({
+			found: true,
+			authorHit: best.authorHit,
+			cardLen: best.cardLen,
+			candidateCount: candidates.length
+		});
+	}`
+
+	type locateResult struct {
+		Found          bool `json:"found"`
+		AuthorHit      bool `json:"authorHit"`
+		CardLen        int  `json:"cardLen"`
+		CandidateCount int  `json:"candidateCount"`
+	}
+
+	tryLocate := func() (locateResult, bool) {
+		var res locateResult
+		evalRes, evalErr := page.Timeout(8*time.Second).Eval(locateCommentJS, payload.CommentContent, payload.AuthorName)
+		if evalErr != nil {
+			return res, false
+		}
+		if json.Unmarshal([]byte(evalRes.Value.Str()), &res) == nil && res.Found {
+			return res, true
+		}
+		return res, false
+	}
+
+	locRes, found := tryLocate()
+	if found {
+		appendAction("locate_initial:hit")
+	}
+
+	// Strategy B: Switch to the target video via "选择作品" / "切换作品" modal if not visible on default video
+	if !found && strings.TrimSpace(payload.VideoTitle) != "" {
+		selectVideoJS := `async (videoTitle) => {
+			const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+			const actions = [];
+			const btns = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
+			let opened = false;
+			for (const el of btns) {
+				if (el.children.length > 2) continue;
+				const txt = (el.innerText || '').trim();
+				if (txt === '选择作品' || txt === '切换作品' || txt === '选择视频' || txt === '去选择') {
+					try { el.click(); actions.push('open:' + txt); opened = true; } catch (_) {}
+					break;
+				}
+			}
+			if (!opened) return JSON.stringify({ switched: false, actions });
+			await sleep(1600);
+
+			const titleClean = String(videoTitle || '').trim();
+			const prefixes = [];
+			if (titleClean.length >= 12) prefixes.push(titleClean.slice(0, 12));
+			if (titleClean.length >= 6) prefixes.push(titleClean.slice(0, 6));
+			if (titleClean.length >= 3) prefixes.push(titleClean.slice(0, 3));
+
+			const roots = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="drawer"], [class*="popover"]'));
+			const scope = roots.length > 0 ? roots[roots.length - 1] : document.body;
+			const els = Array.from(scope.querySelectorAll('*'));
+			let clicked = false;
+			for (const prefix of prefixes) {
+				const matches = els.filter(el => {
+					const t = (el.innerText || '').trim();
+					return t.length >= prefix.length && t.length <= 240 && t.includes(prefix);
+				});
+				matches.sort((a, b) => a.innerText.length - b.innerText.length);
+				if (matches.length > 0) {
+					try {
+						matches[0].click();
+						if (matches[0].parentElement) matches[0].parentElement.click();
+						actions.push('pick:' + prefix);
+						clicked = true;
+						break;
+					} catch (_) {}
+				}
+			}
+			await sleep(1000);
+			const confirmBtn = Array.from(document.querySelectorAll('button')).find(b => {
+				const t = (b.innerText || '').trim();
+				return t === '确定' || t === '确认';
+			});
+			if (confirmBtn) {
+				try { confirmBtn.click(); actions.push('confirm'); } catch (_) {}
+			}
+			await sleep(2500);
+			return JSON.stringify({ switched: clicked, actions });
+		}`
+		if evalRes, evalErr := page.Timeout(15*time.Second).Eval(selectVideoJS, payload.VideoTitle); evalErr == nil {
+			appendAction("switch_video:" + evalRes.Value.Str())
+		}
+		locRes, found = tryLocate()
+		if found {
+			appendAction("locate_after_switch:hit")
+		}
+	}
+
+	// Strategy C: Scroll down and expand nested replies if still not found
+	if !found {
+		for stepIdx := 0; stepIdx < 4 && !found; stepIdx++ {
+			_, _ = page.Timeout(5*time.Second).Eval(`(stepIdx) => {
+				if (stepIdx === 0) {
+					const expanders = Array.from(document.querySelectorAll('button, span, div')).filter(el => {
+						if (el.children.length > 2) return false;
+						const t = (el.innerText || '').trim();
+						return /^展开\d*条回复/.test(t) || t === '查看更多回复';
+					});
+					expanders.slice(0, 6).forEach(el => { try { el.click(); } catch (_) {} });
+				}
+				window.scrollBy(0, 700);
+				document.querySelectorAll('div').forEach(d => {
+					if (d.scrollHeight > d.clientHeight + 120 && d.clientHeight > 200) {
+						d.scrollTop += 650;
+					}
+				});
+				return true;
+			}`, stepIdx)
+			time.Sleep(1200 * time.Millisecond)
+			locRes, found = tryLocate()
+			if found {
+				appendAction(fmt.Sprintf("locate_after_scroll_%d:hit", stepIdx))
+			}
+		}
+	}
+
+	if !found {
+		diag["step"] = "comment_not_found"
+		return diag, errors.New("未在抖音创作者评论页找到该评论（可能已被删除、属于较早历史作品，或尚未同步最新评论列表）")
+	}
+	diag["matchedRow"] = map[string]any{
+		"authorHit":      locRes.AuthorHit,
+		"cardLen":        locRes.CardLen,
+		"candidateCount": locRes.CandidateCount,
+	}
+
+	// Step 2: Click the matched comment's "回复" trigger button via native CDP click
+	triggerEl, err := page.Timeout(5 * time.Second).Element(`[data-dp-reply-trigger="1"]`)
+	if err != nil {
+		diag["step"] = "trigger_missing"
+		return diag, errors.New("找到了目标评论，但未能定位其「回复」按钮")
+	}
+	_ = triggerEl.ScrollIntoView()
+	if err := triggerEl.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		diag["step"] = "trigger_click_failed"
+		return diag, fmt.Errorf("点击评论「回复」按钮失败: %w", err)
+	}
+	appendAction("click_reply_trigger")
+	time.Sleep(900 * time.Millisecond)
+
+	// Step 3: Locate and tag the opened reply editor input
+	tagInputJS := `() => {
+		document.querySelectorAll('[data-dp-reply-input]').forEach(el => el.removeAttribute('data-dp-reply-input'));
+		const isVisible = (el) => {
+			if (!el) return false;
+			const r = el.getBoundingClientRect();
+			if (r.width < 36 || r.height < 16) return false;
+			const st = window.getComputedStyle(el);
+			return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+		};
+		const isEditable = (el) => {
+			if (!el || !isVisible(el)) return false;
+			if (el.disabled || el.readOnly) return false;
+			const tag = (el.tagName || '').toLowerCase();
+			if (tag === 'textarea') return true;
+			if (tag === 'input') {
+				const tp = (el.type || 'text').toLowerCase();
+				if (tp !== 'text' && tp !== 'search' && tp !== '') return false;
+				const ph = (el.placeholder || '').trim();
+				if (ph.includes('搜索') || ph.includes('查找')) return false;
+				return true;
+			}
+			if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') return true;
+			return false;
+		};
+
+		const selector = 'textarea, input, [contenteditable="true"]';
+		let chosen = null;
+		let source = '';
+
+		const row = document.querySelector('[data-dp-reply-row="1"]');
+		const scopes = [];
+		if (row) {
+			scopes.push({ label: 'row', el: row });
+			if (row.nextElementSibling) scopes.push({ label: 'row_next', el: row.nextElementSibling });
+			if (row.parentElement) scopes.push({ label: 'row_parent', el: row.parentElement });
+		}
+		for (const sc of scopes) {
+			const list = Array.from(sc.el.querySelectorAll(selector)).filter(isEditable);
+			if (list.length > 0) {
+				chosen = list[0];
+				source = sc.label;
+				break;
+			}
+		}
+
+		if (!chosen && isEditable(document.activeElement)) {
+			chosen = document.activeElement;
+			source = 'activeElement';
+		}
+
+		if (!chosen) {
+			const all = Array.from(document.querySelectorAll(selector)).filter(isEditable);
+			const hinted = all.find(el => {
+				const ph = (el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || '').trim();
+				return ph.includes('回复') || ph.includes('评论') || ph.includes('善语') || ph.includes('说点');
+			});
+			if (hinted) {
+				chosen = hinted;
+				source = 'placeholder_hint';
+			} else {
+				const textareas = all.filter(el => (el.tagName || '').toLowerCase() === 'textarea' || el.isContentEditable);
+				if (textareas.length > 0) {
+					chosen = textareas[textareas.length - 1];
+					source = 'fallback_textarea';
+				}
+			}
+		}
+
+		if (!chosen) return JSON.stringify({ found: false });
+		chosen.setAttribute('data-dp-reply-input', '1');
+		try { chosen.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+		return JSON.stringify({
+			found: true,
+			source,
+			tag: (chosen.tagName || '').toLowerCase(),
+			placeholder: (chosen.getAttribute('placeholder') || '').slice(0, 40)
+		});
+	}`
+
+	var inputMeta map[string]any
+	if evalRes, evalErr := page.Timeout(6*time.Second).Eval(tagInputJS); evalErr == nil {
+		_ = json.Unmarshal([]byte(evalRes.Value.Str()), &inputMeta)
+	}
+	if inputMeta == nil || inputMeta["found"] != true {
+		diag["step"] = "input_not_found"
+		return diag, errors.New("已点击「回复」按钮，但未能定位到抖音的回复输入框")
+	}
+	diag["matchedInput"] = inputMeta
+
+	inputEl, err := page.Timeout(5 * time.Second).Element(`[data-dp-reply-input="1"]`)
+	if err != nil {
+		diag["step"] = "input_element_missing"
+		return diag, errors.New("未能获取回复输入框句柄")
+	}
+	_ = inputEl.ScrollIntoView()
+	if err := inputEl.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		diag["step"] = "input_click_failed"
+		return diag, fmt.Errorf("聚焦抖音回复输入框失败: %w", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := inputEl.Input(replyText); err != nil {
+		diag["step"] = "input_type_failed"
+		return diag, fmt.Errorf("向抖音回复输入框写入正文失败: %w", err)
+	}
+	appendAction("typed_reply_text")
+	time.Sleep(350 * time.Millisecond)
+
+	// Verify text actually landed inside the input (guards against React/contenteditable focus drift)
+	if checkRes, checkErr := page.Timeout(4*time.Second).Eval(`() => {
+		const el = document.querySelector('[data-dp-reply-input="1"]');
+		if (!el) return '';
+		const val = (el.value !== undefined && el.value !== null && el.value !== '') ? String(el.value) : String(el.innerText || el.textContent || '');
+		return val.trim();
+	}`); checkErr == nil {
+		typedLen := len([]rune(strings.TrimSpace(checkRes.Value.Str())))
+		diag["typedChars"] = typedLen
+		if typedLen == 0 {
+			diag["step"] = "input_empty_after_type"
+			return diag, errors.New("未能将回复内容写入抖音输入框，请重试或在抖音创作者中心确认登录态")
+		}
+	}
+
+	// Step 4: Clear captured network buffer immediately before clicking submit, then tag & click submit button
+	_, _ = page.Timeout(4*time.Second).Eval(`() => { window.__dpCaptured = []; return true; }`)
+
+	tagSubmitJS := `() => {
+		document.querySelectorAll('[data-dp-reply-submit]').forEach(el => el.removeAttribute('data-dp-reply-submit'));
+		const input = document.querySelector('[data-dp-reply-input="1"]');
+		if (!input) return JSON.stringify({ found: false, reason: 'no_input' });
+
+		const isVisible = (el) => {
+			if (!el) return false;
+			const r = el.getBoundingClientRect();
+			if (r.width <= 0 || r.height <= 0) return false;
+			const st = window.getComputedStyle(el);
+			return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+		};
+		const isDisabled = (el) => {
+			if (el.disabled) return true;
+			if (el.getAttribute('aria-disabled') === 'true') return true;
+			const cls = String(el.className || '').toLowerCase();
+			if (cls.includes('disabled')) return true;
+			const st = window.getComputedStyle(el);
+			if (st.cursor === 'not-allowed' || st.pointerEvents === 'none') return true;
+			return false;
+		};
+
+		const priority = { '发送': 4, '发布': 3, '评论': 2, '提交': 2, '回复': 1 };
+		let best = null;
+		let ancestor = input.parentElement;
+		for (let depth = 0; depth < 7 && ancestor && ancestor !== document.body; depth++) {
+			const els = Array.from(ancestor.querySelectorAll('button, [role="button"], span, div'));
+			for (const el of els) {
+				if (el === input || el.contains(input)) continue;
+				if (el.getAttribute('data-dp-reply-trigger') === '1') continue;
+				if (el.children.length > 2) continue;
+				const txt = (el.innerText || '').trim();
+				const prio = priority[txt] || 0;
+				if (prio === 0) continue;
+				if (!isVisible(el) || isDisabled(el)) continue;
+				const score = prio * 100 - depth * 10 + (el.tagName.toLowerCase() === 'button' ? 20 : 0);
+				if (!best || score > best.score) {
+					best = { el, txt, depth, score, tag: el.tagName.toLowerCase() };
+				}
+			}
+			if (best) break;
+			ancestor = ancestor.parentElement;
+		}
+
+		if (!best) return JSON.stringify({ found: false });
+		best.el.setAttribute('data-dp-reply-submit', '1');
+		try { best.el.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch (_) {}
+		return JSON.stringify({ found: true, text: best.txt, tag: best.tag, depth: best.depth });
+	}`
+
+	var submitMeta map[string]any
+	if evalRes, evalErr := page.Timeout(6*time.Second).Eval(tagSubmitJS); evalErr == nil {
+		_ = json.Unmarshal([]byte(evalRes.Value.Str()), &submitMeta)
+	}
+	if submitMeta == nil || submitMeta["found"] != true {
+		diag["step"] = "submit_button_not_found"
+		return diag, errors.New("已输入回复正文，但未能找到可点击的「发送/回复」提交按钮")
+	}
+	diag["matchedSubmit"] = submitMeta
+
+	submitEl, err := page.Timeout(5 * time.Second).Element(`[data-dp-reply-submit="1"]`)
+	if err != nil {
+		diag["step"] = "submit_element_missing"
+		return diag, errors.New("未能获取提交按钮句柄")
+	}
+	if err := submitEl.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		diag["step"] = "submit_click_failed"
+		return diag, fmt.Errorf("点击提交回复按钮失败: %w", err)
+	}
+	appendAction("clicked_submit")
+
+	// Step 5: Poll window.__dpCaptured for real Douyin comment-reply API response (up to 7.5s)
+	postAPIs := make([]map[string]any, 0, 8)
+	deadline := time.Now().Add(7500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(350 * time.Millisecond)
+		tapRes, tapErr := page.Timeout(4 * time.Second).Eval(`() => {
+			const arr = Array.isArray(window.__dpCaptured) ? window.__dpCaptured.splice(0) : [];
+			return JSON.stringify(arr);
+		}`)
+		if tapErr != nil {
+			continue
+		}
+		var tapped []replyTappedResp
+		if json.Unmarshal([]byte(tapRes.Value.Str()), &tapped) != nil || len(tapped) == 0 {
+			continue
+		}
+
+		for _, item := range tapped {
+			b := []byte(item.Body)
+			obj, _ := decodeJSONMap(b)
+			topKeys := make([]string, 0, len(obj))
+			for k := range obj {
+				topKeys = append(topKeys, k)
+			}
+			sort.Strings(topKeys)
+			if len(topKeys) > 12 {
+				topKeys = topKeys[:12]
+			}
+			hasCode, code, msg, hasCommentData := extractReplyAPIStatus(obj)
+
+			entry := map[string]any{
+				"path":    sanitizeDiagURLPath(item.URL),
+				"status":  item.Status,
+				"bytes":   len(b),
+				"topKeys": topKeys,
+			}
+			if hasCode {
+				entry["statusCode"] = code
+			}
+			if msg != "" {
+				entry["statusMsg"] = msg
+			}
+			postAPIs = append(postAPIs, entry)
+			diag["postAPIs"] = postAPIs
+
+			ul := strings.ToLower(item.URL)
+			isWriteAPI := isCommentWriteEndpoint(ul) || (hasCommentData && (strings.Contains(ul, "douyin.com") || strings.Contains(ul, "amemv.com")))
+			if !isWriteAPI {
+				continue
+			}
+
+			log.Printf("[douyin] reply API response: %s http=%d hasCode=%v code=%d msg=%q hasData=%v",
+				sanitizeDiagURLPath(item.URL), item.Status, hasCode, code, msg, hasCommentData)
+
+			if item.Status >= 200 && item.Status < 300 {
+				if (hasCode && code == 0) || (!hasCode && hasCommentData) {
+					diag["step"] = "confirmed"
+					diag["confirmed"] = true
+					diag["confirmedAPI"] = sanitizeDiagURLPath(item.URL)
+					return diag, nil
+				}
+				if hasCode && code != 0 {
+					diag["step"] = "api_rejected"
+					diag["statusCode"] = code
+					diag["statusMsg"] = msg
+					if msg != "" {
+						return diag, fmt.Errorf("抖音拒绝了本次回复（错误码 %d：%s）", code, msg)
+					}
+					return diag, fmt.Errorf("抖音拒绝了本次回复（错误码 %d），请稍后重试或检查是否触发风控", code)
+				}
+			} else if item.Status >= 400 {
+				diag["step"] = "http_error"
+				return diag, fmt.Errorf("抖音回复接口返回 HTTP %d，未能提交成功", item.Status)
+			}
+		}
+	}
+
+	// Check whether Douyin popped up a human verification / captcha dialog
+	if bodyRes, bodyErr := page.Timeout(4*time.Second).Eval(`() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 2000) : ''`); bodyErr == nil {
+		pageTxt := bodyRes.Value.Str()
+		if strings.Contains(pageTxt, "安全验证") || strings.Contains(pageTxt, "滑块") || strings.Contains(pageTxt, "人机验证") || strings.Contains(pageTxt, "拖动下方滑块") {
+			diag["step"] = "captcha_required"
+			return diag, errors.New("抖音触发了安全验证（滑块/验证码），回复未发出，请稍后重试或在抖音创作者中心手动完成验证")
+		}
+	}
+
+	diag["step"] = "unconfirmed_timeout"
+	return diag, errors.New("点击发送后未收到抖音回复接口的成功回执（回复可能未生效，已保留为草稿）。可查看本机诊断接口 /api/account/sync/debug 中的 lastReplyDiag。")
+}
+

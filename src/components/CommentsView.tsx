@@ -62,7 +62,9 @@ export function CommentsView({
   const [tone, setTone] = useState<ReplyTone>('friendly');
   const [aiCandidates, setAiCandidates] = useState<string[]>([]);
   const [aiLoading, setAiLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [sendingReply, setSendingReply] = useState(false);
+  const busy = savingDraft || sendingReply;
 
   useEffect(() => {
     if (initialVideoFilter) {
@@ -143,7 +145,7 @@ export function CommentsView({
       onNotify('请先输入或生成回复草稿内容。', 'error');
       return;
     }
-    setSaving(true);
+    setSavingDraft(true);
     try {
       await studioApi.updateComment(activeComment.id, {
         draftReply: replyText.trim(),
@@ -154,17 +156,17 @@ export function CommentsView({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '保存草稿失败', 'error');
     } finally {
-      setSaving(false);
+      setSavingDraft(false);
     }
   };
 
   const handleMarkReplied = async () => {
     if (!activeComment) return;
     if (!replyText.trim()) {
-      onNotify('请输入回复内容后再发送/标记。', 'error');
+      onNotify('请输入回复内容后再发送。', 'error');
       return;
     }
-    setSaving(true);
+    setSendingReply(true);
     try {
       await studioApi.updateComment(activeComment.id, {
         sentReply: replyText.trim(),
@@ -172,11 +174,12 @@ export function CommentsView({
         replyStatus: 'replied',
       });
       await onCommentsChanged();
-      onNotify('回复已提交并更新评论状态。', 'success');
+      onNotify('回复已成功发送至抖音评论区。', 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '提交回复失败', 'error');
+      await onCommentsChanged().catch(() => {});
+      onNotify(err instanceof Error ? err.message : '提交回复至抖音失败', 'error');
     } finally {
-      setSaving(false);
+      setSendingReply(false);
     }
   };
 
@@ -415,10 +418,11 @@ export function CommentsView({
                 <textarea
                   rows={4}
                   maxLength={300}
+                  disabled={sendingReply}
                   value={replyText}
                   onChange={(e) => setReplyText(e.target.value)}
                   placeholder="编写回复内容，或点击上方 AI 拟定快捷草稿..."
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#0B0D11] border border-white/10 rounded-lg text-white placeholder-[#475569] focus:outline-none focus:border-[#25F4EE]/60 resize-none leading-relaxed"
+                  className="w-full px-3.5 py-2.5 text-sm bg-[#0B0D11] border border-white/10 rounded-lg text-white placeholder-[#475569] focus:outline-none focus:border-[#25F4EE]/60 disabled:opacity-60 resize-none leading-relaxed"
                 />
               </div>
 
@@ -436,20 +440,28 @@ export function CommentsView({
                 <button
                   type="button"
                   onClick={handleSaveDraft}
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E2E8F0] bg-[#1A202C] hover:bg-[#242C3D] border border-white/10 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#E2E8F0] bg-[#1A202C] hover:bg-[#242C3D] disabled:opacity-50 border border-white/10 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  <Save className="w-3.5 h-3.5" />
-                  存为回复草稿
+                  {savingDraft ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  {savingDraft ? '保存中...' : '存为回复草稿'}
                 </button>
                 <button
                   type="button"
                   onClick={handleMarkReplied}
-                  disabled={saving}
+                  disabled={busy}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#FE2C55] hover:bg-[#E0244A] disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  {saving ? '提交中...' : '发送并标记已回复'}
+                  {sendingReply ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  {sendingReply ? '正在提交至抖音...' : '发送回复至抖音'}
                 </button>
               </div>
             </>

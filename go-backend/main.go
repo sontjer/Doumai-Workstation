@@ -427,6 +427,7 @@ func main() {
 
 	var mu sync.RWMutex
 	var lastSyncDiag map[string]any
+	var lastReplyDiag map[string]any
 	state := defaultStudioState(addr, dataDir)
 	if found, err := store.GetJSON("studio_state", &state); err != nil {
 		log.Printf("warn: load state from sqlite: %v", err)
@@ -749,15 +750,21 @@ func main() {
 				return
 			}
 			mu.RLock()
-			diag := lastSyncDiag
-			if diag == nil {
+			if lastSyncDiag == nil && lastReplyDiag == nil {
 				mu.RUnlock()
 				c.JSON(http.StatusOK, gin.H{
-					"message": "尚未执行同步，请先在首页点击「同步最新数据」后再刷新本页面。",
+					"message": "尚未执行同步或评论回复，请先在首页点击「同步最新数据」或尝试回复一条评论后再刷新本页面。",
 				})
 				return
 			}
-			raw, err := json.Marshal(diag)
+			out := make(map[string]any, len(lastSyncDiag)+1)
+			for k, v := range lastSyncDiag {
+				out[k] = v
+			}
+			if lastReplyDiag != nil {
+				out["lastReplyDiag"] = lastReplyDiag
+			}
+			raw, err := json.Marshal(out)
 			mu.RUnlock()
 			writeJSONBytes(c, http.StatusOK, raw, err)
 		})
@@ -1077,6 +1084,92 @@ func main() {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "评论更新格式无效"})
 				return
 			}
+
+			sentText := ""
+			isSendingReply := false
+			if patch.SentReply != nil {
+				r := []rune(strings.TrimSpace(*patch.SentReply))
+				if len(r) > 400 {
+					r = r[:400]
+				}
+				sentText = string(r)
+				if sentText != "" {
+					isSendingReply = true
+				}
+			}
+
+			// For real connected Douyin accounts, actually submit the reply via Douyin Creator Center
+			// and require real API confirmation before marking the comment as replied.
+			if isSendingReply {
+				mu.RLock()
+				connMode, _ := state.Account["connectionMode"].(string)
+				var foundComment map[string]any
+				for _, cm := range state.Comments {
+					if cm["id"] == id {
+						foundComment = cm
+						break
+					}
+				}
+				if foundComment == nil {
+					mu.RUnlock()
+					c.JSON(http.StatusNotFound, gin.H{"error": "评论不存在"})
+					return
+				}
+				videoID, _ := foundComment["videoId"].(string)
+				videoTitle, _ := foundComment["videoTitle"].(string)
+				authorName, _ := foundComment["authorName"].(string)
+				commentContent, _ := foundComment["content"].(string)
+				rawItemID := ""
+				for _, v := range state.Videos {
+					if v["id"] == videoID {
+						rawItemID, _ = v["rawItemId"].(string)
+						if videoTitle == "" {
+							videoTitle, _ = v["title"].(string)
+						}
+						break
+					}
+				}
+				mu.RUnlock()
+
+				if connMode != "demo" {
+					replyCtx, cancel := context.WithTimeout(c.Request.Context(), 65*time.Second)
+					defer cancel()
+					replyDiag, replyErr := rodEngine.ReplyComment(replyCtx, douyin.ReplyCommentPayload{
+						CommentID:      id,
+						VideoID:        videoID,
+						RawItemID:      rawItemID,
+						VideoTitle:     videoTitle,
+						AuthorName:     authorName,
+						CommentContent: commentContent,
+						ReplyText:      sentText,
+					})
+					if replyErr != nil {
+						mu.Lock()
+						if replyDiag != nil {
+							lastReplyDiag = replyDiag
+						}
+						for _, cm := range state.Comments {
+							if cm["id"] == id {
+								cm["draftReply"] = sentText
+								if st, _ := cm["replyStatus"].(string); st == "" || st == "pending" {
+									cm["replyStatus"] = "drafted"
+								}
+								break
+							}
+						}
+						_ = store.SetJSON("studio_state", state)
+						mu.Unlock()
+						c.JSON(http.StatusBadRequest, gin.H{"error": replyErr.Error()})
+						return
+					}
+					if replyDiag != nil {
+						mu.Lock()
+						lastReplyDiag = replyDiag
+						mu.Unlock()
+					}
+				}
+			}
+
 			mu.Lock()
 			var target map[string]any
 			for _, cm := range state.Comments {
@@ -1094,12 +1187,9 @@ func main() {
 							cm["replyStatus"] = st
 						}
 					}
-					if patch.SentReply != nil {
-						r := []rune(*patch.SentReply)
-						if len(r) > 400 {
-							r = r[:400]
-						}
-						cm["sentReply"] = string(r)
+					if isSendingReply {
+						cm["sentReply"] = sentText
+						cm["draftReply"] = ""
 						cm["replyStatus"] = "replied"
 						cm["repliedAt"] = time.Now().Format("2006-01-02 15:04")
 					}
