@@ -7,7 +7,7 @@ mkdir -p "$OUT_DIR"
 
 echo "[1/3] Building modern React frontend..."
 cd "$ROOT_DIR"
-npm install
+npm install --no-audit --no-fund
 npm run build
 
 echo "[2/3] Embedding frontend dist/ into go-backend/web/..."
